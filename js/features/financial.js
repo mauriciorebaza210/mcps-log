@@ -364,8 +364,17 @@ async function loadFinancialHub() {
     }
     
     if (crmRes.ok) {
+      // ⚠️ ASSIGN UNCONDITIONALLY. On the very first Financial Hub visit of a
+      // session, `cachedVisits` (financial.js:323) is reliably null — nothing
+      // else writes 'fin_visits' — so the synchronous hydration branch above
+      // never runs and `_finCrmCache` is still its `[]` module default. If
+      // `crm_data` had ALREADY been warmed by home.js's prefetch and happens to
+      // match this response byte-for-byte, the old code's `changed`-gated
+      // assignment never fired either — leaving `_finCrmCache` empty even
+      // though a fresh, correct response just arrived, which is why Clients
+      // showed zero rows until a hard refresh re-ran the (working) cached path.
+      _finCrmCache = crmRes.data || [];
       if (!cachedCrm || JSON.stringify(cachedCrm) !== JSON.stringify(crmRes.data)) {
-        _finCrmCache = crmRes.data || [];
         _appCacheSet('crm_data', _finCrmCache);
         changed = true;
       }
@@ -1218,29 +1227,40 @@ function _clientsPatch(quoteId, fields) {
   return item;
 }
 
+const _finBillingPending = new Set();
+
 // Set this month's (or `month`'s) payment_log entry. `extra` carries QuickBooks
 // fields (qbo_invoice_id, total, …) onto the entry.
 async function _clientsMarkBilling(quoteId, status, extra = {}, month = _clientsCurrentMonthKey()) {
+  const pendingKey = quoteId + '|' + month;
+  if (_finBillingPending.has(pendingKey)) {   // a save for this client/month is already in flight
+    return { ok: false, error: 'A billing save for this client is already in progress.' };
+  }
   const item = (_finCrmCache || []).find(i => i.quote_id === quoteId);
   if (!item) return { ok: false, error: 'Client not found.' };
 
-  const log = _clientsPaymentLog(item);
-  const entryIdx = log.findIndex(e => e.month === month);
-  const entry = { ...(entryIdx > -1 ? log[entryIdx] : { month }), ...extra, status };
-  if (entryIdx > -1) log[entryIdx] = entry;
-  else log.push(entry);
+  _finBillingPending.add(pendingKey);
+  try {
+    const log = _clientsPaymentLog(item);
+    const entryIdx = log.findIndex(e => e.month === month);
+    const entry = { ...(entryIdx > -1 ? log[entryIdx] : { month }), ...extra, status };
+    if (entryIdx > -1) log[entryIdx] = entry;
+    else log.push(entry);
 
-  const prevLog = item.payment_log;
-  _clientsPatch(quoteId, { payment_log: log });
-  _renderClientsTab();
-
-  const res = await _clientsWrite({ action: 'update_lead', quote_id: quoteId, payment_log: log });
-  if (!res.ok) {
-    _clientsPatch(quoteId, { payment_log: prevLog });
+    const prevLog = item.payment_log;
+    _clientsPatch(quoteId, { payment_log: log });
     _renderClientsTab();
-    _clientsToast(`${res.error || 'Billing update failed.'}`, null, 'error');
+
+    const res = await _clientsWrite({ action: 'update_lead', quote_id: quoteId, payment_log: log });
+    if (!res.ok) {
+      _clientsPatch(quoteId, { payment_log: prevLog });
+      _renderClientsTab();
+      _clientsToast(`${res.error || 'Billing update failed.'}`, null, 'error');
+    }
+    return res;
+  } finally {
+    _finBillingPending.delete(pendingKey);
   }
-  return res;
 }
 
 function _renderClientsTab() {
