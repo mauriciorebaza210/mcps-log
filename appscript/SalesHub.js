@@ -1882,7 +1882,7 @@ function buildAgreementTermsHtml_(q) {
     clauseHtml('7. Term & Cancellation',
       isRecurring
         ? '<p>This Agreement operates on a <b>month-to-month</b> basis.</p>' +
-          '<p>Either party may terminate this Agreement with written or emailed notice. Services performed prior ' +
+          '<p>Either party may terminate this Agreement with written notice or electronic communication. Services performed prior ' +
           'to the termination date remain billable, and chemicals or materials already applied are non-refundable.</p>'
         : '<p>This Agreement covers the one-time service described above and is complete upon delivery of that ' +
           'service and the associated report.</p>' +
