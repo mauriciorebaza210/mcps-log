@@ -17,7 +17,9 @@ var STAFF_NOTIFY_EVENTS = {
   agreement_signed: {
     label: 'Agreement signed',
     description: 'A customer signs their service agreement.',
-    defaultOnUsernames: ['mau', 'tony']
+    defaultOnUsernames: ['mau', 'tony'],
+    // Always emailed, regardless of the Users sheet or Profile toggles (Mau, 2026-11-25).
+    alwaysEmails: ['mauricio@mcpoolsolutions.org', 'antonio@mcpoolsolutions.org']
   },
   startup_scheduled: {
     label: 'Startup scheduled',
@@ -184,7 +186,21 @@ function staffNotifyRenderEmail_(eventType, ctx) {
 function staffNotifyEvent_(eventType, ctx) {
   try {
     if (!STAFF_NOTIFY_EVENTS[eventType]) return;
-    var recipients = staffNotifyRecipients_(eventType);
+    // Opted-in users plus the event's hardcoded addresses, one email per address.
+    // A failure reading the Users sheet must not stop the hardcoded sends.
+    var recipients = [];
+    try { recipients = staffNotifyRecipients_(eventType); } catch (recErr) {
+      Logger.log('staffNotifyRecipients_ failed for ' + eventType + ': ' + recErr);
+    }
+    var seen = {};
+    recipients = recipients.concat((STAFF_NOTIFY_EVENTS[eventType].alwaysEmails || []).map(function (em) {
+      return { email: em };
+    })).filter(function (r) {
+      var k = String(r.email || '').trim().toLowerCase();
+      if (!k || seen[k]) return false;
+      seen[k] = true;
+      return true;
+    });
     if (!recipients.length) return;
     var rendered = staffNotifyRenderEmail_(eventType, ctx || {});
     recipients.forEach(function (r) {
