@@ -2174,6 +2174,20 @@ function buildWelcomeEmailHtml_(d) {
       '</td></tr>'
     : '';
 
+  // Monthly billing note. Recurring service only: startups and Green-to-Clean
+  // are one-time charges, so a "monthly due date" would be wrong for them.
+  var billingCard = isRecurringWelcomeService_(d.serviceName)
+    ? '<table role="presentation" width="100%" cellpadding="0" cellspacing="0" ' +
+        'style="background:#F3F5F6;border-radius:10px;margin:22px 0 8px;"><tr>' +
+        '<td style="padding:16px 18px;">' +
+          '<div style="font-family:' + MCPS_EMAIL_FH_ + ';font-weight:bold;font-size:10px;letter-spacing:.12em;' +
+            'text-transform:uppercase;color:#1FA7A8;margin-bottom:4px;">How billing works</div>' +
+          '<div style="font-family:' + MCPS_EMAIL_FB_ + ';font-size:14px;line-height:1.6;color:#3A4645;">' +
+            'You&rsquo;ll receive your first month&rsquo;s invoice from QuickBooks on the day of your first ' +
+            'service, and that date becomes your monthly due date.</div>' +
+        '</td></tr></table>'
+    : '';
+
   var body =
     '<tr><td style="padding:30px 32px 4px;">' +
       '<div style="font-family:' + MCPS_EMAIL_FB_ + ';font-size:15px;line-height:1.65;color:#3A4645;margin:0 0 18px;">' +
@@ -2186,6 +2200,7 @@ function buildWelcomeEmailHtml_(d) {
       '<div style="font-family:' + MCPS_EMAIL_FH_ + ';font-weight:bold;font-size:12px;letter-spacing:.14em;' +
         'text-transform:uppercase;color:#0D3D3E;margin:24px 0 4px;">What happens next</div>' +
       '<table role="presentation" width="100%" cellpadding="0" cellspacing="0">' + mcpsEmailSteps_(steps) + '</table>' +
+      billingCard +
     '</td></tr>';
 
   return mcpsEmailShell_(
@@ -2195,6 +2210,13 @@ function buildWelcomeEmailHtml_(d) {
     }) + body + cta + mcpsEmailFooter_(),
     'Your agreement is signed. Here is what happens next.'
   );
+}
+
+// True for monthly-billed service. Startups and Green-to-Clean are one-time.
+function isRecurringWelcomeService_(serviceName) {
+  var s = String(serviceName || '').toLowerCase();
+  return !(s.indexOf('startup') !== -1 || s.indexOf('green') !== -1 || s.indexOf('gtc') !== -1 ||
+    s.indexOf('g2c') !== -1 || s.indexOf('one-time') !== -1 || s.indexOf('one time') !== -1);
 }
 
 function buildWelcomeEmailText_(d) {
@@ -2215,6 +2237,12 @@ function buildWelcomeEmailText_(d) {
       : '1. We schedule your first visit and let you know your service day.',
     '2. Your technician arrives — ' + d.serviceName + ', with a service report after every visit.',
     '3. You relax. Consistent care, transparent pricing, no surprises.',
+    '',
+    isRecurringWelcomeService_(d.serviceName) ? 'HOW BILLING WORKS' : '',
+    isRecurringWelcomeService_(d.serviceName)
+      ? 'You will receive your first month\'s invoice from QuickBooks on the day of your first service, and ' +
+        'that date becomes your monthly due date.'
+      : '',
     '',
     d.signedPdfUrl ? 'Your signed agreement: ' + d.signedPdfUrl : '',
     '',
