@@ -2212,11 +2212,14 @@ function buildWelcomeEmailHtml_(d) {
   );
 }
 
-// True for monthly-billed service. Startups and Green-to-Clean are one-time.
+// True for monthly-billed recurring service (Weekly Full Service, Bi-Weekly
+// Maintenance — labels in js/lib/pricing.js). Allow-list on purpose: startups,
+// Green-to-Clean and repair jobs are one-time charges and must not be told about
+// a monthly due date, and an unknown service type should stay quiet too.
 function isRecurringWelcomeService_(serviceName) {
   var s = String(serviceName || '').toLowerCase();
-  return !(s.indexOf('startup') !== -1 || s.indexOf('green') !== -1 || s.indexOf('gtc') !== -1 ||
-    s.indexOf('g2c') !== -1 || s.indexOf('one-time') !== -1 || s.indexOf('one time') !== -1);
+  if (s.indexOf('startup') !== -1 || s.indexOf('green') !== -1 || s.indexOf('repair') !== -1) return false;
+  return /weekly|maintenance|monthly/.test(s);
 }
 
 function buildWelcomeEmailText_(d) {
