@@ -2603,7 +2603,9 @@ function handleSignAgreement_(payload) {
         customerName: signatureName || value_(q, 'customer_name') ||
           [value_(q, 'first_name'), value_(q, 'last_name')].filter(Boolean).join(' '),
         quoteId: quoteId,
-        poolId: (activate && activate.pool_id) || ''
+        poolId: (activate && activate.pool_id) || '',
+        serviceName: value_(q, 'service') || '',
+        signedVia: 'Portal e-sign'
       });
     } catch (staffNotifyErr) {
       Logger.log('staffNotifyEvent_ agreement_signed failed: ' + staffNotifyErr);
@@ -3749,6 +3751,10 @@ function handleServiceAgreementSigned_(payload) {
   }
   if (!quoteId) return { ok: false, error: 'quote_id, agreement_id, row_number, or signrequest_id required' };
 
+  // Zapier retries a step it thinks failed; only the first SIGNED transition
+  // should email staff.
+  const wasAlreadySigned = !!agreement && String(agreement.status || '').toUpperCase() === 'SIGNED';
+
   const activate = activateQuoteServiceFromAgreement_(quoteId, signedAt, payload.activation_method || 'SIGNED_AGREEMENT');
   const refreshedAgreement = agreement || findRowByValue_(agreements, 'source_quote_id', quoteId);
   if (refreshedAgreement) {
@@ -3758,6 +3764,24 @@ function handleServiceAgreementSigned_(payload) {
     if (payload.signrequest_id) softSetCell_(agreements, refreshedAgreement._rowNum, 'signrequest_id', payload.signrequest_id);
     if (activate.service_account_id) softSetCell_(agreements, refreshedAgreement._rowNum, 'service_account_id', activate.service_account_id);
     softSetCell_(agreements, refreshedAgreement._rowNum, 'updated_at', nowIso_());
+  }
+
+  // Notify staff (same event as the in-portal e-sign). Non-blocking.
+  if (!wasAlreadySigned && activate && activate.ok !== false) {
+    try {
+      const hit = getQuoteById_(quoteId);
+      const qo = (hit && hit.object) || {};
+      staffNotifyEvent_('agreement_signed', {
+        customerName: [value_(qo, 'first_name'), value_(qo, 'last_name')].filter(Boolean).join(' ') ||
+          value_(qo, 'customer_name'),
+        quoteId: quoteId,
+        poolId: activate.pool_id || value_(qo, 'pool_id') || '',
+        serviceName: value_(qo, 'service') || '',
+        signedVia: 'SignRequest'
+      });
+    } catch (staffNotifyErr) {
+      Logger.log('staffNotifyEvent_ agreement_signed (SignRequest) failed: ' + staffNotifyErr);
+    }
   }
   return activate;
 }

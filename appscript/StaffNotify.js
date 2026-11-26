@@ -137,12 +137,18 @@ function staffNotifyShell_(title, rows, linkUrl, linkLabel) {
 function staffNotifyRenderEmail_(eventType, ctx) {
   var portal = staffNotifyPortalUrl_();
   if (eventType === 'agreement_signed') {
+    // ctx.isAmendment / ctx.signedVia / ctx.serviceName are optional; older
+    // callers that only pass customerName/quoteId/poolId render as before.
+    var what = ctx.isAmendment ? 'Amendment signed' : 'Agreement signed';
     return {
-      subject: 'Agreement signed — ' + (ctx.customerName || 'a customer'),
-      html: staffNotifyShell_('Agreement signed', [
-        ['Customer', ctx.customerName], ['Quote', ctx.quoteId], ['Pool', ctx.poolId]
+      subject: what + ' — ' + (ctx.customerName || 'a customer'),
+      html: staffNotifyShell_(what, [
+        ['Customer', ctx.customerName], ['Service', ctx.serviceName], ['Signed via', ctx.signedVia],
+        ['Quote', ctx.quoteId], ['Pool', ctx.poolId]
       ], portal + '/#quotes', 'Open Quotes in the portal'),
-      text: 'Agreement signed by ' + (ctx.customerName || '') +
+      text: what + ' by ' + (ctx.customerName || '') +
+        (ctx.serviceName ? ' (' + ctx.serviceName + ')' : '') +
+        (ctx.signedVia ? ' via ' + ctx.signedVia : '') +
         (ctx.quoteId ? ' — quote ' + ctx.quoteId : '') + (ctx.poolId ? ', pool ' + ctx.poolId : '') +
         '.\n' + portal + '/#quotes'
     };

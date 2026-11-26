@@ -274,6 +274,20 @@ function handleSignAmendment_(payload) {
       activationMethod: 'IN_PORTAL_ESIGN_AMENDMENT'
     });
 
+    // Notify staff. Non-blocking: the amendment is already signed and recorded.
+    try {
+      staffNotifyEvent_('agreement_signed', {
+        isAmendment: true,
+        customerName: signatureName,
+        quoteId: String(value_(approval, 'quote_id') || ''),
+        poolId: String(value_(hit.object, 'pool_id') || ''),
+        serviceName: String(value_(amendmentView, 'service') || ''),
+        signedVia: 'Portal e-sign'
+      });
+    } catch (staffNotifyErr) {
+      Logger.log('staffNotifyEvent_ agreement_signed (amendment) failed: ' + staffNotifyErr);
+    }
+
     return {
       ok: true,
       status: 'SIGNED',
