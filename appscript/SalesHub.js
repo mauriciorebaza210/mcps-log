@@ -760,6 +760,25 @@ function legacyContractFlowActive_() {
   }
 }
 
+// "December 25, 2026" for customer emails. Sheets hands back a yyyy-MM-dd cell
+// as a Date object, which String() turns into "Fri Dec 25 2026 00:00:00 GMT-0600
+// (Central Standard Time)". A plain yyyy-MM-dd or MM/dd/yyyy string is formatted
+// from its parts (no timezone math, so the day can't shift). Anything else is
+// returned unchanged rather than guessed at.
+function formatEmailDate_(v) {
+  if (v === null || v === undefined || v === '') return '';
+  var MONTHS = ['January', 'February', 'March', 'April', 'May', 'June', 'July',
+    'August', 'September', 'October', 'November', 'December'];
+  if (Object.prototype.toString.call(v) === '[object Date]') {
+    if (isNaN(v.getTime())) return '';
+    return Utilities.formatDate(v, Session.getScriptTimeZone(), 'MMMM d, yyyy');
+  }
+  var s = String(v).trim(), m;
+  if ((m = /^(\d{4})-(\d{2})-(\d{2})/.exec(s)) && MONTHS[+m[2] - 1]) return MONTHS[+m[2] - 1] + ' ' + (+m[3]) + ', ' + m[1];
+  if ((m = /^(\d{1,2})\/(\d{1,2})\/(\d{4})$/.exec(s)) && MONTHS[+m[1] - 1]) return MONTHS[+m[1] - 1] + ' ' + (+m[2]) + ', ' + m[3];
+  return s;
+}
+
 function buildAgreementLinkEmailHtml_(d) {
   var facts = [
     ['Service', d.serviceName],
@@ -923,7 +942,7 @@ function handleSendProposalForApproval_(payload) {
       customerName: [value_(q, 'first_name'), value_(q, 'last_name')].filter(Boolean).join(' ').trim() || 'Customer',
       serviceName: value_(q, 'service') || 'Pool Service',
       serviceAddress: [value_(q, 'address'), value_(q, 'city'), value_(q, 'zip_code')].filter(Boolean).join(', '),
-      validUntil: value_(proposal, 'valid_until') || '',
+      validUntil: formatEmailDate_(value_(proposal, 'valid_until')),
       approvalUrl: approvalUrl
     };
     const sendMsg = {
