@@ -862,6 +862,67 @@ function buildAgreementLinkEmailText_(d) {
   ].filter(function (line) { return line !== ''; }).join('\n');
 }
 
+// Staff-only: return the customer's signing link WITHOUT emailing anyone.
+// ⚠️ This function must never send. It reuses an existing active link if there
+// is one; otherwise it creates the approval row exactly like a send would
+// (status SENT is what the signing page accepts) but with followup_enabled=false
+// so the unsigned-agreement reminders never chase it. Customer gets nothing
+// until staff share the link themselves.
+function handleGetSigningLink_(payload) {
+  try {
+    ensureNormalizedSalesSheets_();
+    let quoteId = String(payload.quote_id || '').trim();
+    if (!quoteId && payload.agreement_id) {
+      const agr = findRowByValue_(ensureSheet_('Service_Agreements', MCPS_SERVICE_AGREEMENT_HEADERS),
+        'agreement_id', String(payload.agreement_id).trim());
+      quoteId = agr ? String(agr.source_quote_id || '').trim() : '';
+    }
+    if (!quoteId) return { ok: false, error: 'quote_id or agreement_id required' };
+    const hit = getQuoteById_(quoteId);
+    if (!hit) return { ok: false, error: 'Quote not found: ' + quoteId };
+    const result = getProposalByQuoteId_(quoteId);
+    const proposal = result.proposal;
+    if (!proposal) return { ok: false, error: 'Proposal not found for quote ' + quoteId };
+
+    const approvals = ensureSheet_('Proposal_Approvals', MCPS_PROPOSAL_APPROVAL_HEADERS);
+    let approval = findActiveProposalApproval_(proposal.proposal_id);
+    let created = false;
+    if (!approval) {
+      const now = nowIso_();
+      const expires = new Date();
+      expires.setDate(expires.getDate() + 30);
+      const approvalId = nextSequence_(approvals, 'approval_id', 'APR', 6);
+      appendObject_(approvals, {
+        approval_id: approvalId,
+        proposal_id: proposal.proposal_id,
+        quote_id: quoteId,
+        token: proposalApprovalToken_(),
+        status: 'SENT',
+        customer_note: 'Link copied by staff (not emailed)',
+        sent_at: now,
+        responded_at: '',
+        expires_at: expires.toISOString(),
+        created_at: now,
+        updated_at: now
+      }, MCPS_PROPOSAL_APPROVAL_HEADERS);
+      approval = findRowByValue_(approvals, 'approval_id', approvalId);
+      created = true;
+      ensureColumn_(approvals, 'followup_enabled');
+      softSetCell_(approvals, approval._rowNum, 'followup_enabled', 'false');
+    }
+    return {
+      ok: true,
+      approval_url: proposalApprovalUrl_(String(approval.token), ''),
+      approval_id: String(approval.approval_id || ''),
+      expires_at: String(approval.expires_at || ''),
+      created: created,
+      emailed: false
+    };
+  } catch (e) {
+    return { ok: false, error: 'handleGetSigningLink_ Error: ' + e };
+  }
+}
+
 function handleSendProposalForApproval_(payload) {
   try {
     ensureNormalizedSalesSheets_();
@@ -4121,6 +4182,10 @@ function handleNormalizedSalesAction_(payload) {
 
   if (action === 'send_proposal_for_approval') {
     return handleSendProposalForApproval_(payload);
+  }
+
+  if (action === 'get_signing_link') {
+    return handleGetSigningLink_(payload);
   }
 
   if (action === 'get_service_accounts') {

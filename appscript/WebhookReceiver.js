@@ -2254,6 +2254,7 @@ function doPost(e) {
       get_proposals_by_status: true,
       update_proposal_status: true,
       send_proposal_for_approval: true,
+      get_signing_link: true,
       get_service_agreements: true,
       get_client_service_agreements: true,
       get_location_service_agreements: true,
@@ -2288,7 +2289,8 @@ function doPost(e) {
            payload.action === 'get_client_service_agreements' ||
            payload.action === 'get_location_service_agreements' ||
            payload.action === 'update_contract_followups' ||
-           payload.action === 'update_agreement_expiration') &&
+           payload.action === 'update_agreement_expiration' ||
+           payload.action === 'get_signing_link') &&
           !hasRole(auth, 'admin') && !hasRole(auth, 'manager')) {
         return jsonResponse_({ ok: false, error: 'Not authorized.' });
       }
