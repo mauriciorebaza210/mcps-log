@@ -39,6 +39,7 @@ const _qDef = () => ({
   editable:true, edit_blocked_reason:'', change_log:[], line_items:[],
   proposal_status:'none', proposal_url:'', proposal_image_data_url:'', proposal_image_preview:'', proposal_error:'',
   proposal_send_status:'none', proposal_sent_at:'', proposal_approval_url:'',
+  link_copy_status:'',   // '' | 'loading' | 'copied' | 'manual' — Copy Signing Link (never emails)
   // ⚠️ These must mirror the fallbacks in buildProposalScopeHtml_() and
   // buildProposalServiceRowsHtml_() (appscript/SalesHub.js). If they drift, the
   // admin's chips show one thing and the generated PDF shows another.
@@ -1279,6 +1280,9 @@ async function qSaveEdit() {
   if (_qS.editable === false) return;
   const c = _qS._calc;
   if (!c || !c.pricing_ready) return;
+  if (_qS.edit_saving) return;          // ignore double-clicks while a save is in flight
+  _qS.edit_saving = true;
+  qRenderSavedCard();
   const msg = document.getElementById('q-save-msg');
   if (msg) { msg.className = 'q-msg'; msg.textContent = 'Saving changes…'; }
   try {
@@ -1312,9 +1316,11 @@ async function qSaveEdit() {
         ? `Updated. ${res.changes.length} change${res.changes.length === 1 ? '' : 's'} recorded.`
         : 'Nothing changed.';
     }
-    qRenderSavedCard();
   } catch (e) {
     if (msg) { msg.className = 'q-msg err'; msg.textContent = 'Network error saving changes.'; }
+  } finally {
+    _qS.edit_saving = false;
+    qRenderSavedCard();
   }
 }
 
@@ -1452,9 +1458,16 @@ function qRenderSavedCard() {
           ${proposalReady ? `<a class="q-btn-outline" href="${_qS.proposal_url}" target="_blank" rel="noopener">View Packet</a>` : ''}
           ${proposalReady ? `<a class="q-btn-outline" href="/agreement.html?preview=1&quote=${encodeURIComponent(_qS.saved_id)}" target="_blank" rel="noopener">Preview Agreement</a>` : ''}
           ${proposalReady ? `<button class="q-btn-primary" onclick="qSendProposalApproval()" ${_qS.proposal_send_status === 'sending' ? 'disabled' : ''}>${proposalSendLabel}</button>` : ''}
-          ${_qS.proposal_approval_url ? `<a class="q-btn-outline" href="${_qS.proposal_approval_url}" target="_blank" rel="noopener">Signing Link</a>` : ''}
+          ${proposalReady ? `<button class="q-btn-outline" onclick="qCopySigningLink()" title="Copies the client's signing link. Does not email the client." ${_qS.link_copy_status === 'loading' ? 'disabled' : ''}>${_qS.link_copy_status === 'loading' ? 'Getting link…' : (_qS.link_copy_status === 'copied' ? 'Link copied ✓' : 'Copy Signing Link')}</button>` : ''}
+          ${_qS.proposal_approval_url ? `<a class="q-btn-outline" href="${esc(_qS.proposal_approval_url)}" target="_blank" rel="noopener">Signing Link</a>` : ''}
         </div>
       </div>
+      ${proposalReady ? `<div style="font-size:.74rem;color:var(--muted);margin-top:.35rem">Copy Signing Link doesn't email the client.${_qS.link_copy_status === 'copied' ? ' Link copied (not emailed).' : ''}</div>` : ''}
+      ${_qS.link_copy_status === 'manual' && _qS.proposal_approval_url ? `<div style="display:flex;gap:.35rem;align-items:center;margin-top:.35rem">
+        <input id="q-signing-link" type="text" readonly value="${esc(_qS.proposal_approval_url)}" onclick="this.select()"
+          style="flex:1;min-width:0;padding:.3rem .5rem;border:1px solid var(--border);border-radius:6px;font-size:.76rem">
+        <span style="font-size:.74rem;color:var(--muted)">Press ⌘C to copy (not emailed)</span>
+      </div>` : ''}
     </div>`;
   }
 
@@ -1521,7 +1534,7 @@ function qRenderSavedCard() {
       <div style="display:flex;gap:.4rem;flex-wrap:wrap">
         ${_qS.editable === false
           ? `<span class="q-contract-status none" title="${esc(_qS.edit_blocked_reason)}">Read-only \u2014 signed</span>`
-          : `<button class="q-btn-primary" onclick="qSaveEdit()" title="Re-price and record this change">Save Changes</button>`}
+          : `<button class="q-btn-primary" onclick="qSaveEdit()" title="Re-price and record this change" ${_qS.edit_saving ? 'disabled' : ''}>${_qS.edit_saving ? 'Saving…' : 'Save Changes'}</button>`}
         <button class="q-btn-ghost q-edit-btn" onclick="qToggleEditPanel(true)">Edit Info</button>
       </div>
     </div>
@@ -1702,6 +1715,55 @@ async function qSendProposalApproval() {
   qRenderSavedCard();
 }
 
+
+// Copy the client's signing link WITHOUT emailing them (GAS get_signing_link:
+// reuses the active link or creates one with follow-up reminders off).
+// The link is cached on _qS, so later clicks copy instantly with no network call.
+// After a slow round trip some browsers refuse clipboard writes, so fall back to
+// execCommand, then to a selectable box (same approach as amdCopyLink in contracts.js).
+async function qCopySigningLink() {
+  if (!_qS.saved_id || _qS.link_copy_status === 'loading') return;
+  _qS.proposal_error = '';
+  if (!_qS.proposal_approval_url) {
+    _qS.link_copy_status = 'loading';
+    qRenderSavedCard();
+    try {
+      const res = await api({ action: 'get_signing_link', quote_id: _qS.saved_id });
+      if (!res.ok || !res.approval_url) {
+        _qS.link_copy_status = '';
+        _qS.proposal_error = res.error || 'Could not get the signing link.';
+        qRenderSavedCard();
+        return;
+      }
+      _qS.proposal_approval_url = res.approval_url;
+    } catch (e) {
+      _qS.link_copy_status = '';
+      _qS.proposal_error = 'Network error — check connection.';
+      qRenderSavedCard();
+      return;
+    }
+  }
+  _qS.link_copy_status = (await _qCopyText_(_qS.proposal_approval_url)) ? 'copied' : 'manual';
+  qRenderSavedCard();
+  if (_qS.link_copy_status === 'manual') {
+    const box = document.getElementById('q-signing-link');
+    if (box) { box.focus(); box.select(); }
+  }
+}
+
+async function _qCopyText_(text) {
+  try {
+    if (navigator.clipboard && window.isSecureContext) { await navigator.clipboard.writeText(text); return true; }
+  } catch (e) { /* fall through */ }
+  try {
+    const ta = document.createElement('textarea');
+    ta.value = text; ta.setAttribute('readonly', ''); ta.style.position = 'fixed'; ta.style.opacity = '0';
+    document.body.appendChild(ta); ta.select();
+    const ok = document.execCommand('copy');
+    document.body.removeChild(ta);
+    return !!ok;
+  } catch (e) { return false; }
+}
 
 function qToggleEditPanel(show) {
   const panel = document.getElementById('q-edit-panel');
