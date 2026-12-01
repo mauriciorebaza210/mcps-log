@@ -14,16 +14,27 @@ let _notesExpanded = new Set(); // pool_ids whose notes panel is open (survives 
 
 function _safeId_(s) { return String(s).replace(/[^a-zA-Z0-9_-]/g, '_'); }
 
+let _poolNotesFetchInFlight = null;   // { key, promise } — same shape as _routeFetchInFlight
+
 // Fetch notes for the current week and re-render (decoupled from route_data cache).
 function _loadPoolNotes_() {
-  return apiGet({ action: 'get_pool_notes', token: _s.token, week_start: _weekStartForOffset_(_weekOffset) })
+  const weekStart = _weekStartForOffset_(_weekOffset);
+  if (_poolNotesFetchInFlight && _poolNotesFetchInFlight.key === weekStart) {
+    return _poolNotesFetchInFlight.promise;
+  }
+  const promise = apiGet({ action: 'get_pool_notes', token: _s.token, week_start: weekStart })
     .then(res => {
       if (res && res.ok) {
         _poolNotes = res.notes || {};
         if (_routeData) renderRoutePage();
       }
     })
-    .catch(() => {});
+    .catch(() => {})
+    .finally(() => {
+      if (_poolNotesFetchInFlight && _poolNotesFetchInFlight.key === weekStart) _poolNotesFetchInFlight = null;
+    });
+  _poolNotesFetchInFlight = { key: weekStart, promise };
+  return promise;
 }
 
 // Renders the collapsible NOTES block for one pool card. Shown when the pool has
@@ -209,6 +220,8 @@ function _completionKeysForPool_(pool, fallbackIdx) {
 }
 
 function _isPoolCompleted_(doneSet, pool, fallbackIdx) {
+  // One-time jobs share pool_ids with weekly stops — use the job's own status.
+  if (pool && pool._visit_type === 'job') return !!(pool._job && pool._job.status === 'completed');
   return _completionKeysForPool_(pool, fallbackIdx).some(k => doneSet.has(k));
 }
 
@@ -406,11 +419,17 @@ function _fetchRouteDataViaGas_(op) {
 }
 
 function _fetchRouteData_(op, opts) {
-  return _fetchRouteDataViaSheets_(op, opts).catch(() => _fetchRouteDataViaGas_(op));
+  return _fetchRouteDataViaSheets_(op, opts).catch(() => _fetchRouteDataViaGas_(op)).then(res => {
+    // One-time jobs: a fresh server week is the canonical source for its jobs.
+    if (res && res.ok && typeof _jobsIngestPayload_ === 'function') _jobsIngestPayload_(res, true);
+    return res;
+  });
 }
 
 function loadRoutes(opOverride) {
   const op = opOverride || _activeOp;
+  // Resume one-time-job changes queued in an earlier session (this user only).
+  if (!window._jobsBooted && typeof _jobsBoot_ === 'function') { window._jobsBooted = true; _jobsBoot_(); }
 
   // ── Submit return: paint the known same-day route immediately ──────────────
   // Route optimization should not visibly reshuffle after a log submit; it only
@@ -503,6 +522,31 @@ function _mergeScheduledVisits_(days, visits) {
   visits.forEach(v => {
     if (!v.scheduled_date) return;
     const dayObj = dayMap[v.scheduled_date];
+    if (dayObj && v.visit_type === 'job') {
+      // One-time jobs are always their own stop — never folded into a weekly stop.
+      if (!dayObj.pools) dayObj.pools = [];
+      if (dayObj.pools.some(p => p._scheduled_visit_id === v.scheduled_visit_id)) return;
+      dayObj.pools.push({
+        pool_id:            v.pool_id,
+        customer_name:      v.customer_name,
+        address:            v.address,
+        city:               v.city,
+        service:            'One-time job',
+        maps_url:           '',
+        lat:                '',
+        lng:                '',
+        operator:           v.assigned_technician,
+        pinned:             false,
+        gate_code:          v.gate_code || '',
+        notes:              v.notes || '',
+        _is_scheduled_visit:  true,
+        _visit_type:          'job',
+        _scheduled_visit_id:  v.scheduled_visit_id,
+        _scheduled_visit_status: v.status,
+        _job:                 v.job
+      });
+      return;
+    }
     if (dayObj) {
       if (!dayObj.pools) dayObj.pools = [];
       const existingIdx = dayObj.pools.findIndex(p => p.pool_id === v.pool_id);
@@ -527,6 +571,7 @@ function _mergeScheduledVisits_(days, visits) {
           lng:                '',
           operator:           v.assigned_technician,
           pinned:             false,
+          gate_code:          v.gate_code || '',
           startup_start_date: _startupDateFromVisit_(v.scheduled_date, v.visit_type),
           _is_scheduled_visit:  true,
           _visit_type:          v.visit_type,
@@ -636,16 +681,10 @@ function switchMapView(view) {
   if (view === 'week') {
     document.getElementById('map-week-view').style.display = 'block';
     document.getElementById('map-month-view').style.display = 'none';
-    const addBtn = document.getElementById('btn-add-adhoc');
-    if (addBtn) addBtn.style.display = 'none';
     if (!_routeData) loadRoutes();
   } else {
     document.getElementById('map-week-view').style.display = 'none';
     document.getElementById('map-month-view').style.display = 'block';
-    if (isAdmin()) {
-      const addBtn = document.getElementById('btn-add-adhoc');
-      if (addBtn) addBtn.style.display = 'block';
-    }
     loadCalendarData(_calMonth, _calYear);
   }
 }
@@ -657,18 +696,32 @@ function navMonth(dir) {
   loadCalendarData(_calMonth, _calYear);
 }
 
+let _calLoadSeq = 0;   // guards against an earlier, slower month's response landing after a later one
+
 function loadCalendarData(m, y) {
-  document.getElementById('route-loading').style.display = 'block';
-  document.getElementById('route-content').style.display = 'none';
+  // ⚠️ NEVER hide #route-content here — it's the shared wrapper #map-month-view
+  // itself lives inside (see index.html), so toggling it off blanked the ENTIRE
+  // Technician Hub schedule page (header, view toggle, everything), not just the
+  // calendar grid, and #route-loading has no spinner markup of its own — the
+  // result was a plain blank screen for however long calendar_data took. The
+  // week view's loading state (_showRouteSkeleton in app.js) keeps its wrapper
+  // visible and only replaces its own inner content; do the same here.
+  const cellsEl = document.getElementById('cal-cells');
+  if (cellsEl) cellsEl.innerHTML = `<div class="route-loading" style="grid-column: span 7"><div class="spinner"></div></div>`;
 
   const t = new Date(y, m - 1, 1).toLocaleString('default', { month: 'long', year: 'numeric' });
   const titleEl = document.getElementById('cal-month-title');
   if (titleEl) titleEl.textContent = t;
 
+  // Rapid clicks on the month-nav arrows (or Week→Month→Week→Month) fire a new
+  // request without cancelling the last one. GAS calls don't race in order, so
+  // without this a slower, now-stale earlier month's response could land AFTER
+  // the one the user is actually looking at and silently overwrite it.
+  const seq = ++_calLoadSeq;
+
   apiGet({ action: 'calendar_data', token: _s.token, month: m, year: y, operator: _activeOp })
     .then(res => {
-      document.getElementById('route-loading').style.display = 'none';
-      document.getElementById('route-content').style.display = 'block';
+      if (seq !== _calLoadSeq) return;   // superseded by a newer month request
       if (!res.ok) {
         document.getElementById('cal-cells').innerHTML = `<div style="grid-column: span 7; padding: 2rem; text-align: center;">Error: ${res.error}</div>`;
         return;
@@ -687,13 +740,14 @@ function loadCalendarData(m, y) {
       renderMapCalendar();
     })
     .catch(e => {
-      document.getElementById('route-loading').style.display = 'none';
-      document.getElementById('route-content').style.display = 'block';
+      if (seq !== _calLoadSeq) return;
       document.getElementById('cal-cells').innerHTML = `<div style="grid-column: span 7; padding: 2rem; text-align: center;">Network Error: ${e.message}</div>`;
     });
 }
 
 function renderMapCalendar() {
+  const newJobBtn = document.getElementById('btn-new-job');
+  if (newJobBtn) newJobBtn.style.display = isAdmin() ? '' : 'none';
   const wrap = document.getElementById('cal-cells');
   if (!wrap) return;
   if (!_calData || !_calData.length) { wrap.innerHTML = ''; return; }
@@ -714,8 +768,15 @@ function renderMapCalendar() {
 
     // One-time work from Scheduled_Visits: startups, first-month/temporary
     // series, G2C. The week board has always shown these; the month view now does too.
-    if (day.visits && day.visits.length > 0) {
-      pillsHtml += `<div class="cal-pill visit">${day.visits.length} ${day.visits.length === 1 ? 'Visit' : 'Visits'}</div>`;
+    const dayJobs = (day.visits || []).filter(v => v.visit_type === 'job');
+    const otherVisits = (day.visits || []).filter(v => v.visit_type !== 'job');
+    if (otherVisits.length > 0) {
+      pillsHtml += `<div class="cal-pill visit">${otherVisits.length} ${otherVisits.length === 1 ? 'Visit' : 'Visits'}</div>`;
+    }
+    if (dayJobs.length > 0) {
+      const openJobs = dayJobs.filter(v => v.status !== 'completed').length;
+      if (openJobs) pillsHtml += `<div class="cal-pill job">${openJobs} ${openJobs === 1 ? 'Job' : 'Jobs'}</div>`;
+      if (dayJobs.length - openJobs) pillsHtml += `<div class="cal-pill job done">${dayJobs.length - openJobs} done</div>`;
     }
 
     // Adhocs (already filtered softly by backend for technicians, though we enforce admin only on adHoc sheet)
@@ -762,17 +823,32 @@ function _visitTypeLabel_(visitType) {
 }
 
 function showCalDayDetails(idx) {
-  const day = _calData[idx];
+  let day = _calData[idx];
   if (!day) return;
   const c = document.getElementById('cal-detail-card');
   c.style.display = 'block';
+  if (typeof _jobCalDate !== 'undefined') _jobCalDate = day.date;
+  const dayJobs = (day.visits || []).filter(v => v.visit_type === 'job');
+  if (typeof _jobsIngestJobs_ === 'function') _jobsIngestJobs_(dayJobs.map(v => v.job));
+  day = Object.assign({}, day, { visits: (day.visits || []).filter(v => v.visit_type !== 'job') });
 
   let html = `<div style="font-family:'Oswald',sans-serif;font-size:1.1rem;color:var(--teal);border-bottom:1px solid var(--border);padding-bottom:0.5rem;margin-bottom:1rem;">Details for ${day.date}</div>`;
 
   if ((!day.weeklies || !day.weeklies.length) && (!day.adhocs || !day.adhocs.length) &&
-      (!day.visits || !day.visits.length)) {
+      (!day.visits || !day.visits.length) && !dayJobs.length) {
     html += `<div style="color:var(--muted);font-size:0.9rem;">No services scheduled.</div>`;
   } else {
+    if (dayJobs.length > 0) {
+      html += `<div style="font-weight:600;margin-bottom:0.5rem;font-size:0.85rem;color:var(--muted);text-transform:uppercase;">One-time Jobs (${dayJobs.length})</div>`;
+      dayJobs.forEach(v => {
+        const j = v.job || {};
+        const done = v.status === 'completed';
+        html += `<button class="cal-job-row${done ? ' done' : ''}" onclick="openJobSheet(${jsArg(v.scheduled_visit_id)})">
+          <span class="cal-job-title">${escHtml(j.title || v.title || 'Job')}${done ? ' <span class="cal-pill job done">done</span>' : ''}</span>
+          <span class="cal-job-sub">${escHtml(j.restricted ? '' : ((j.client && j.client.name) || v.customer_name || ''))} · 👤 ${escHtml(v.operator || 'Unassigned')}</span>
+        </button>`;
+      });
+    }
     // Scheduled visits first — they are the exceptions, and the reason someone
     // opened this day.
     if (day.visits && day.visits.length > 0) {
@@ -829,63 +905,6 @@ function showCalDayDetails(idx) {
   c.innerHTML = html;
   c.scrollIntoView({ behavior: 'smooth', block: 'end' });
 }
-
-// ── AdHoc Modal ──
-function openAdHocModal() {
-  document.getElementById('adhoc-date').value = new Date().toLocaleDateString('en-CA');
-  document.getElementById('adhoc-type').value = 'Proposal';
-  document.getElementById('adhoc-customer').value = '';
-  document.getElementById('adhoc-address').value = '';
-  document.getElementById('adhoc-notes').value = '';
-
-  const opSel = document.getElementById('adhoc-operator');
-  if (opSel) {
-    opSel.innerHTML = '<option value="">Unassigned</option>';
-    if (window._calOperatorList) {
-      _calOperatorList.forEach(op => {
-        opSel.innerHTML += `<option value="${op}">${op}</option>`;
-      });
-    } else if (_routeData && _routeData.all_operators) {
-      _routeData.all_operators.forEach(op => {
-        opSel.innerHTML += `<option value="${op}">${op}</option>`;
-      });
-    }
-  }
-
-  document.getElementById('adhoc-modal-backdrop').classList.add('open');
-}
-
-function closeAdHocModal() {
-  document.getElementById('adhoc-modal-backdrop').classList.remove('open');
-}
-
-function saveAdHocEvent() {
-  const btn = document.getElementById('btn-save-adhoc');
-  const evt = {
-    date: document.getElementById('adhoc-date').value,
-    type: document.getElementById('adhoc-type').value,
-    customer_name: document.getElementById('adhoc-customer').value.trim(),
-    address: document.getElementById('adhoc-address').value.trim(),
-    operator: document.getElementById('adhoc-operator').value,
-    notes: document.getElementById('adhoc-notes').value.trim(),
-  };
-
-  if (!evt.date) { alert("Date is required"); return; }
-
-  btn.disabled = true; btn.textContent = 'Saving...';
-  api({ action: 'add_adhoc_event', token: _s.token, event: evt })
-    .then(res => {
-      btn.disabled = false; btn.textContent = 'Save Event';
-      if (!res.ok) { alert(res.error || "Failed to save event"); return; }
-      closeAdHocModal();
-      loadCalendarData(_calMonth, _calYear); // reload
-    })
-    .catch(e => {
-      btn.disabled = false; btn.textContent = 'Save Event';
-      alert("Network error: " + e.message);
-    });
-}
-
 
 // ── Form Editor (Admin) ──────────────────────────────────────────────────────
 let _formSchema = [];
@@ -1185,6 +1204,10 @@ function renderGtcJobsBanner() {
 
 function renderRoutePage() {
   if (!_routeData) return;
+  if (typeof _jobsApplyToRouteData_ === 'function') _jobsApplyToRouteData_();
+  if (typeof _jobPrefetchClients_ === 'function') _jobPrefetchClients_();
+  const newJobBtn = document.getElementById('btn-new-job');
+  if (newJobBtn) newJobBtn.style.display = isAdmin() ? '' : 'none';
 
   // Admin op filter
   const opRow = document.getElementById('op-filter-row');
@@ -1410,6 +1433,10 @@ function renderDayCard(dayData) {
   // Pool stop list
   html += '<div class="pool-stops">';
   pools.forEach((pool, idx) => {
+    if (pool._visit_type === 'job' && typeof _jobStopCardHtml_ === 'function') {
+      html += _jobStopCardHtml_(pool, idx);
+      return;
+    }
     const pId = pool.pool_id || String(idx);
     const done = _isPoolCompleted_(doneSet, pool, idx);
     const svcClass = getSvcClass_(pool.service);
@@ -1798,6 +1825,84 @@ function renderProfileTab() {
     try { prefs = JSON.parse(user.shift_preferences); } catch (e) { prefs = {}; }
   }
   renderShiftRows(prefs);
+  renderNotifyPrefsSection();
+}
+
+// ─── Notification preferences ────────────────────────────────────────────────
+// Catalog mirrors appscript/StaffNotify.js's STAFF_NOTIFY_EVENTS. Kept in sync
+// by hand since there's no build step to generate one from the other — a label
+// change on either side never needs a change on the other.
+const NOTIFY_EVENT_CATALOG = [
+  { key: 'agreement_signed',         label: 'Agreement signed',              hint: "A customer signs their service agreement." },
+  { key: 'startup_scheduled',        label: 'Startup scheduled',             hint: 'A pool startup gets scheduled.' },
+  { key: 'issue_alert_reported',     label: 'Issue/alert reported',          hint: 'A technician reports an issue from the field.' },
+  { key: 'service_request_submitted', label: 'New service request submitted', hint: 'A customer submits a pool service request form.' }
+];
+
+// Self only, for now — editing a teammate's prefs would need their prefs
+// fetched separately (they don't arrive with _usersCache), and nobody asked
+// for that yet. Hidden rather than removed from the DOM so a later admin-edit
+// feature just needs to flip this check and supply the other user's prefs.
+function renderNotifyPrefsSection() {
+  const wrap = document.getElementById('profile-notify-section');
+  const rows = document.getElementById('profile-notify-rows');
+  if (!wrap || !rows) return;
+
+  const isSelf = _profileOp === _s.username;
+  wrap.style.display = isSelf ? 'block' : 'none';
+  if (!isSelf) return;
+
+  const prefs = _s.notify_prefs || {};
+  rows.innerHTML = NOTIFY_EVENT_CATALOG.map(ev => {
+    const on = !!(prefs[ev.key] && prefs[ev.key].email);
+    return `<div class="notify-pref-row" data-event="${ev.key}">
+      <div>
+        <div class="notify-pref-label">${escHtml(ev.label)}</div>
+        <div class="notify-pref-hint">${escHtml(ev.hint)}</div>
+      </div>
+      <div class="notify-pref-toggles">
+        <label class="notify-toggle">
+          <input type="checkbox" ${on ? 'checked' : ''} onchange="toggleNotifyPref('${ev.key}', this)">
+          <span>Email</span>
+        </label>
+        <label class="notify-toggle notify-toggle-disabled" title="Coming soon">
+          <input type="checkbox" disabled>
+          <span>Push — coming soon</span>
+        </label>
+      </div>
+    </div>`;
+  }).join('');
+}
+
+// Optimistic: the toggle (and the session's own copy of the pref) flips
+// immediately; only a failed save rolls it back, with an inline error rather
+// than a reload or a blocking confirmation.
+function toggleNotifyPref(eventKey, checkboxEl) {
+  const enabled = checkboxEl.checked;
+  const msgEl = document.getElementById('profile-notify-msg');
+  if (msgEl) msgEl.style.display = 'none';
+
+  _s.notify_prefs = _s.notify_prefs || {};
+  _s.notify_prefs[eventKey] = _s.notify_prefs[eventKey] || {};
+  const prior = !!_s.notify_prefs[eventKey].email;
+  _s.notify_prefs[eventKey].email = enabled;
+  localStorage.setItem('mcps_s', JSON.stringify(_s));
+
+  function rollback(message) {
+    checkboxEl.checked = prior;
+    _s.notify_prefs[eventKey].email = prior;
+    localStorage.setItem('mcps_s', JSON.stringify(_s));
+    if (msgEl) {
+      msgEl.className = 'im error';
+      msgEl.textContent = message;
+      msgEl.style.display = 'block';
+      setTimeout(() => { msgEl.style.display = 'none'; }, 4000);
+    }
+  }
+
+  api({ action: 'update_notification_prefs', token: _s.token, event_type: eventKey, channel: 'email', enabled })
+    .then(res => { if (!res.ok) rollback(res.error || 'Could not save that preference.'); })
+    .catch(() => rollback('Network error — could not save that preference.'));
 }
 
 function switchProfileOp(op) {
@@ -2310,6 +2415,7 @@ function pasSaveGateCode() {
       if (res.ok) {
         const pool = findPool_(_pasState.pool_id);
         if (pool) pool.gate_code = gateCode;
+        _clearRouteCache();
         btn.textContent = 'Saved ✓';
         setTimeout(() => { btn.textContent = 'Save'; }, 2000);
         renderRoutePage();

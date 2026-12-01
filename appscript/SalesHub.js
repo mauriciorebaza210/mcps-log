@@ -108,8 +108,20 @@ const MCPS_QUOTE_EXTRA_HEADERS = [
   'startup_company_email'
 ];
 
+// openById costs roughly a second per call, and nearly every sheet helper went
+// through here — a single customer page load opened the same file ~13 times.
+// The handle is valid for the whole execution, so open it once.
+let crmSpreadsheet_ = null;
 function getCrmSpreadsheet_() {
-  return SpreadsheetApp.openById(MCPS_CRM_SS_ID);
+  if (!crmSpreadsheet_) crmSpreadsheet_ = SpreadsheetApp.openById(MCPS_CRM_SS_ID);
+  return crmSpreadsheet_;
+}
+
+// Read-only sheet lookup for hot public paths. ensureSheet_ re-checks headers and
+// re-freezes row 1 on every call — a write, on a page the customer is waiting on.
+// Falls back to ensureSheet_ only if the tab genuinely doesn't exist yet.
+function getSheetFast_(name, headers) {
+  return getCrmSpreadsheet_().getSheetByName(name) || ensureSheet_(name, headers);
 }
 
 // 2. The Settings Spreadsheet (where the script is attached / where 'Settings' tab lives)
@@ -158,7 +170,12 @@ function ensureSheet_(name, headers) {
   return sheet;
 }
 
-function ensureNormalizedSalesSheets_() {
+// Just the Quotes sheet's own link columns — the cheap part of
+// ensureNormalizedSalesSheets_ (one sheet, header-row check only). Callers that
+// only touch Quotes (e.g. handleUpdateLead_ on a status/notes/billing edit) use
+// this instead of the full function, which also opens and header-checks eight
+// unrelated sheets (Clients, Proposals, Service_Agreements, ...) on every call.
+function ensureQuotesLinkHeaders_() {
   const quotes = getCrmSheet_();
   if (!quotes) throw new Error('Quotes sheet not found');
   const qHeaders = quotes.getRange(1, 1, 1, quotes.getLastColumn()).getValues()[0];
@@ -168,6 +185,11 @@ function ensureNormalizedSalesSheets_() {
       qHeaders.push(h);
     }
   });
+  return quotes;
+}
+
+function ensureNormalizedSalesSheets_() {
+  ensureQuotesLinkHeaders_();
   ensureSheet_('Clients', MCPS_CLIENT_HEADERS);
   ensureSheet_('Client_Locations', MCPS_LOCATION_HEADERS);
   ensureSheet_('Proposals', MCPS_PROPOSAL_HEADERS);
@@ -1019,13 +1041,15 @@ function buildAgreementPagePayload_(quoteRow, proposal, approval) {
 
 function handleGetProposalApproval_(payload) {
   try {
-    ensureNormalizedSalesSheets_();
+    // ⚠️ No ensureNormalizedSalesSheets_ here. This is the customer's signing page:
+    // the schema migration it ran wrote to nine tabs on every open and was most of
+    // the wait. Any sheet this reads already exists once a link has been sent.
     const token = String(payload.token || '').trim();
     if (!token) return { ok: false, error: 'Approval link is missing a token.' };
-    const approvals = ensureSheet_('Proposal_Approvals', MCPS_PROPOSAL_APPROVAL_HEADERS);
+    const approvals = getSheetFast_('Proposal_Approvals', MCPS_PROPOSAL_APPROVAL_HEADERS);
     const approval = findRowByValue_(approvals, 'token', token);
     if (!approval) return { ok: false, error: 'This approval link is invalid.' };
-    const proposal = findRowByValue_(ensureSheet_('Proposals', MCPS_PROPOSAL_HEADERS), 'proposal_id', approval.proposal_id);
+    const proposal = findRowByValue_(getSheetFast_('Proposals', MCPS_PROPOSAL_HEADERS), 'proposal_id', approval.proposal_id);
     const hit = getQuoteById_(approval.quote_id);
     if (!proposal || !hit) return { ok: false, error: 'This proposal is no longer available.' };
     // ⚠️ An amendment token whose target row is missing or mistyped must FAIL,
@@ -1035,7 +1059,7 @@ function handleGetProposalApproval_(payload) {
     const targetId = String(value_(approval, 'target_agreement_id') || '').trim();
     if (targetId) {
       const amdRow = findRowByValue_(
-        ensureSheet_('Service_Agreements', MCPS_SERVICE_AGREEMENT_HEADERS), 'agreement_id', targetId);
+        getSheetFast_('Service_Agreements', MCPS_SERVICE_AGREEMENT_HEADERS), 'agreement_id', targetId);
       if (!amdRow) {
         return { ok: false, error: 'This amendment is no longer available.' };
       }
@@ -1420,6 +1444,46 @@ function handleUpdateContractFollowups_(payload) {
     };
   } catch (e) {
     return { ok: false, error: 'handleUpdateContractFollowups_ Error: ' + e };
+  }
+}
+
+// ── Edit the signing-link expiration directly ────────────────────────────────
+// A resend (send_proposal_for_approval) always re-emails the customer AND resets
+// the window to a fresh 30 days. Staff sometimes just need to extend — or pull
+// in — the deadline on a link that is already out, without sending another
+// email. This edits expires_at on the existing approval row in place.
+function handleUpdateAgreementExpiration_(payload) {
+  try {
+    const quoteId = String(payload.quote_id || '').trim();
+    if (!quoteId) return { ok: false, error: 'quote_id required' };
+    const expiresAt = new Date(payload.expires_at);
+    if (isNaN(expiresAt.getTime())) return { ok: false, error: 'A valid expiration date is required.' };
+
+    const approvals = ensureSheet_('Proposal_Approvals', MCPS_PROPOSAL_APPROVAL_HEADERS);
+    // Original (non-amendment) approval for this quote, most recently created.
+    // ⚠️ NO status filter — an already-EXPIRED row (status only ever gets
+    // stamped EXPIRED lazily, the moment someone tries a dead link) is exactly
+    // the one staff are trying to fix, so excluding it here would be self-
+    // defeating.
+    const candidates = sheetToObjects_(approvals).rows.filter(function(r) {
+      return String(r.quote_id || '') === quoteId && !String(r.target_agreement_id || '').trim();
+    }).sort(function(a, b) { return String(b.created_at || '').localeCompare(String(a.created_at || '')); });
+    const approval = candidates[0];
+    if (!approval) return { ok: false, error: 'No signing link found for this contract.' };
+
+    const status = String(approval.status || '').toUpperCase();
+    if (status && status !== 'SENT' && status !== 'EXPIRED') {
+      return { ok: false, error: 'This agreement has already been ' + status.toLowerCase() + ' — its expiration can no longer be changed.' };
+    }
+
+    softSetCell_(approvals, approval._rowNum, 'expires_at', expiresAt.toISOString());
+    // Pushing the deadline out un-expires a link that had lapsed.
+    if (status === 'EXPIRED') softSetCell_(approvals, approval._rowNum, 'status', 'SENT');
+    softSetCell_(approvals, approval._rowNum, 'updated_at', nowIso_());
+
+    return { ok: true, quote_id: quoteId, approval_id: String(approval.approval_id || ''), expires_at: expiresAt.toISOString(), status: status === 'EXPIRED' ? 'SENT' : status };
+  } catch (e) {
+    return { ok: false, error: 'handleUpdateAgreementExpiration_ Error: ' + e };
   }
 }
 
@@ -2479,6 +2543,20 @@ function handleSignAgreement_(payload) {
     } catch (welcomeErr) {
       welcomeEmail = { ok: false, skipped: false, error: String(welcomeErr) };
       Logger.log('sendSignedAgreementWelcomeEmail_ exception: ' + welcomeErr);
+    }
+
+    // 9. Notify staff who've opted in. Non-blocking: no staff session exists on
+    // this flow (it's authenticated by the customer's signing token), so this
+    // can only say WHO signed, not who on staff triggered it.
+    try {
+      staffNotifyEvent_('agreement_signed', {
+        customerName: signatureName || value_(q, 'customer_name') ||
+          [value_(q, 'first_name'), value_(q, 'last_name')].filter(Boolean).join(' '),
+        quoteId: quoteId,
+        poolId: (activate && activate.pool_id) || ''
+      });
+    } catch (staffNotifyErr) {
+      Logger.log('staffNotifyEvent_ agreement_signed failed: ' + staffNotifyErr);
     }
 
     return {
@@ -4016,6 +4094,10 @@ function handleNormalizedSalesAction_(payload) {
     return handleUpdateContractFollowups_(payload);
   }
 
+  if (action === 'update_agreement_expiration') {
+    return handleUpdateAgreementExpiration_(payload);
+  }
+
   if (action === 'create_direct_service_agreement' || action === 'create_service_agreement_from_proposal') {
     const data = payload.agreement || payload;
     if (data.quote_id) {
@@ -4086,34 +4168,39 @@ function handleImportLeads_(leads) {
   const headers = sheet.getRange(1, 1, 1, sheet.getLastColumn()).getValues()[0];
   const nowIso = new Date().toISOString();
 
-  const newRows = leads.map(l => {
-    let row = new Array(headers.length).fill("");
-    row[getColIdx_(headers, 'quote_id')] = "Q-" + Utilities.getUuid().substring(0,8);
-    row[getColIdx_(headers, 'first_name')] = l.first_name || "";
-    row[getColIdx_(headers, 'last_name')] = l.last_name || "";
-    row[getColIdx_(headers, 'email')] = l.email || "";
-    row[getColIdx_(headers, 'phone')] = l.phone || "";
-    row[getColIdx_(headers, 'address')] = l.address || "";
-    row[getColIdx_(headers, 'city')] = l.city || "";
-    row[getColIdx_(headers, 'area')] = l.area || "";
-    row[getColIdx_(headers, 'status')] = "LEAD";
-    // Written to BOTH columns on purpose: the import has always stored pool info
-    // in specs_summary while the CRM lead drawer reads item.pool_info, so every
-    // imported pool description was invisible in the UI it was imported for.
-    row[getColIdx_(headers, 'specs_summary')] = l.pool_info || "";
-    row[getColIdx_(headers, 'pool_info')] = l.pool_info || "";
-    row[getColIdx_(headers, 'year_built')] = l.year_built || "";
-    row[getColIdx_(headers, 'contact_log')] = "[]";
-    row[getColIdx_(headers, 'timestamp')] = nowIso;
-    row[getColIdx_(headers, 'imported_at')] = nowIso;
-    // Real provenance. Deliberately NOT quote_source, which means "which tool
-    // created this row" and is read elsewhere as a version discriminator.
-    row[getColIdx_(headers, 'lead_source')] = l.lead_source || "import";
-    return row;
-  });
+  // Ids are always generated here: the public import never accepts caller-supplied
+  // quote ids (only the trusted one-time-job path, createJobLead_, does).
+  const newRows = leads.map(l => buildLeadRow_(headers, l, nowIso, "Q-" + Utilities.getUuid().substring(0,8)));
 
   sheet.getRange(sheet.getLastRow() + 1, 1, newRows.length, headers.length).setValues(newRows);
   return { ok: true, count: newRows.length };
+}
+
+// One Quotes lead row. Shared by handleImportLeads_ and createJobLead_ (OneTimeJobs.js).
+function buildLeadRow_(headers, l, nowIso, quoteId) {
+  let row = new Array(headers.length).fill("");
+  row[getColIdx_(headers, 'quote_id')] = quoteId;
+  row[getColIdx_(headers, 'first_name')] = l.first_name || "";
+  row[getColIdx_(headers, 'last_name')] = l.last_name || "";
+  row[getColIdx_(headers, 'email')] = l.email || "";
+  row[getColIdx_(headers, 'phone')] = l.phone || "";
+  row[getColIdx_(headers, 'address')] = l.address || "";
+  row[getColIdx_(headers, 'city')] = l.city || "";
+  row[getColIdx_(headers, 'area')] = l.area || "";
+  row[getColIdx_(headers, 'status')] = "LEAD";
+  // Written to BOTH columns on purpose: the import has always stored pool info
+  // in specs_summary while the CRM lead drawer reads item.pool_info, so every
+  // imported pool description was invisible in the UI it was imported for.
+  row[getColIdx_(headers, 'specs_summary')] = l.pool_info || "";
+  row[getColIdx_(headers, 'pool_info')] = l.pool_info || "";
+  row[getColIdx_(headers, 'year_built')] = l.year_built || "";
+  row[getColIdx_(headers, 'contact_log')] = "[]";
+  row[getColIdx_(headers, 'timestamp')] = nowIso;
+  row[getColIdx_(headers, 'imported_at')] = nowIso;
+  // Real provenance. Deliberately NOT quote_source, which means "which tool
+  // created this row" and is read elsewhere as a version discriminator.
+  row[getColIdx_(headers, 'lead_source')] = l.lead_source || "import";
+  return row;
 }
 
 /**
@@ -4160,8 +4247,11 @@ function mcpsClosedStatus_(key) {
 }
 
 function handleUpdateLead_(payload) {
-  ensureNormalizedSalesSheets_();
-  const sheet = getCrmSheet_(); // Updated to use the CRM sheet helper
+  // ⚠️ NOT the full ensureNormalizedSalesSheets_ — that header-checks eight other
+  // sheets (Clients, Proposals, Service_Agreements, ...) that a status/notes/
+  // billing edit never touches. syncQuoteToNormalized_ below calls the full
+  // version itself, on the (uncommon) occasions it actually runs.
+  const sheet = ensureQuotesLinkHeaders_();
   const headers = sheet.getRange(1, 1, 1, sheet.getLastColumn()).getValues()[0];
   const data = sheet.getDataRange().getValues();
   
@@ -4292,12 +4382,31 @@ function handleUpdateLead_(payload) {
     }
   }
 
-  try {
-    syncQuoteToNormalized_(payload.quote_id);
-  } catch(syncErr) {
-    softSetCell_(sheet, rowIdx, 'migration_status', 'SYNC_FAILED');
-    softSetCell_(sheet, rowIdx, 'migration_notes', String(syncErr));
-    logMigration_('handleUpdateLead_', 'ERROR', 'Normalized sync failed for ' + payload.quote_id, 1, syncErr);
+  // ⚠️ ONLY RE-RUN THE FULL NORMALIZED SYNC WHEN SOMETHING IT OWNS CHANGED.
+  // syncQuoteToNormalized_ re-finds (or creates) the client/location/proposal/
+  // agreement/service-account rows for this quote — several full-sheet scans
+  // across 5-6 spreadsheet tabs. None of that depends on status, notes, the
+  // contact log, or billing fields: those live on the Quotes row directly. A
+  // quote that is already linked (migration_status MIGRATED with a client_id)
+  // only needs re-syncing when a pool_id is newly assigned, since that is what
+  // flips the linked location's pool_id/active flag. Running the full chain on
+  // every save — including a "mark lost" or "set up billing" click that
+  // touches none of those columns — was the reason those saves were slow.
+  const migStatusIdx = headers.map(h => String(h).toLowerCase().trim()).indexOf('migration_status');
+  const clientIdIdx = headers.map(h => String(h).toLowerCase().trim()).indexOf('client_id');
+  const alreadyLinked = migStatusIdx !== -1 && clientIdIdx !== -1 &&
+    String(data[rowIdx - 1][migStatusIdx] || '').toUpperCase() === 'MIGRATED' &&
+    String(data[rowIdx - 1][clientIdIdx] || '').trim() !== '';
+  const needsSync = !alreadyLinked || !!(payload.pool_id && String(payload.pool_id).trim());
+
+  if (needsSync) {
+    try {
+      syncQuoteToNormalized_(payload.quote_id);
+    } catch(syncErr) {
+      softSetCell_(sheet, rowIdx, 'migration_status', 'SYNC_FAILED');
+      softSetCell_(sheet, rowIdx, 'migration_notes', String(syncErr));
+      logMigration_('handleUpdateLead_', 'ERROR', 'Normalized sync failed for ' + payload.quote_id, 1, syncErr);
+    }
   }
 
   return { ok: true };
@@ -4949,17 +5058,31 @@ function addStartupPoolToRoutes_(quoteHeaders, quoteRow, poolId) {
       status:        'scheduled',
       created_by:    ''   // auth doesn't flow into this helper; left empty
     };
+    var anyCreated = false;
     [
       { visit_type: 'startup_day_1', offset: 0 },
       { visit_type: 'startup_day_2', offset: 1 },
       { visit_type: 'startup_day_3', offset: 2 }
     ].forEach(function(v) {
-      createScheduledVisitIfMissing_(poolId, v.visit_type, Object.assign({}, svBase, {
+      var res = createScheduledVisitIfMissing_(poolId, v.visit_type, Object.assign({}, svBase, {
         visit_type:     v.visit_type,
         scheduled_date: svAddDays_(startupDate, v.offset)
       }));
+      if (res && !res.skipped) anyCreated = true;
     });
     Logger.log('addStartupPoolToRoutes_: created 3 startup visits for ' + poolId);
+
+    // Notify staff who've opted in — only on an actual new schedule, not a
+    // re-save of a quote whose startup visits already exist (idempotent above).
+    // Covers both entry points that reach this function (direct quote save and
+    // builder-request approval) with one hook, since both funnel through here.
+    if (anyCreated) {
+      try {
+        staffNotifyEvent_('startup_scheduled', { customerName: customerName, poolId: poolId, startupDate: startupDate });
+      } catch (staffNotifyErr) {
+        Logger.log('staffNotifyEvent_ startup_scheduled failed: ' + staffNotifyErr);
+      }
+    }
   } catch (svErr) {
     Logger.log('addStartupPoolToRoutes_: startup visit creation failed (non-blocking): ' + svErr);
   }

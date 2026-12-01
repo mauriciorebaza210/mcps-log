@@ -13,6 +13,8 @@
 <script src="https://cdnjs.cloudflare.com/ajax/libs/leaflet/1.9.4/leaflet.min.js"></script>
 <script src="https://unpkg.com/pdf-lib@1.17.1/dist/pdf-lib.min.js"></script>
 <link rel="stylesheet" href="/style.css?v=jobs-ui-v2">
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Montserrat:wght@600;700&family=Open+Sans:wght@400;600;700&display=swap">
+<link rel="stylesheet" href="/lifecycle.css?v=32">
 <!-- Restores the legacy service log styling over the v2 rules left in style.css.
      Must stay after style.css. Disabled by the ?svc=v2 loader below. -->
 <link rel="stylesheet" href="/service-log-legacy.css?v=1" id="svc-legacy-css">
@@ -212,7 +214,7 @@
               <button class="mvt-btn active" id="btn-view-week" onclick="switchMapView('week')">Week</button>
               <button class="mvt-btn" id="btn-view-month" onclick="switchMapView('month')">Month</button>
             </div>
-            <button class="map-add-evt-btn" id="btn-add-adhoc" style="display:none" onclick="openAdHocModal()">+ Add Event</button>
+            <button class="map-add-evt-btn" id="btn-new-job" style="display:none" onclick="openNewJob()">+ New Job</button>
           </div>
 
           <!-- Admin operator filter -->
@@ -297,6 +299,15 @@
             <div class="im" id="avail-msg" style="display:none;margin-top:.75rem"></div>
           </div>
 
+          <!-- Notification preferences — self only, so this stays hidden when an
+               admin is viewing someone else's profile from the team grid above. -->
+          <div class="avail-section" id="profile-notify-section" style="display:none">
+            <div class="avail-section-title">NOTIFICATIONS</div>
+            <div class="avail-section-hint">Choose which events email you.</div>
+            <div id="profile-notify-rows" class="notify-pref-rows"></div>
+            <div class="im" id="profile-notify-msg" style="display:none;margin-top:.5rem"></div>
+          </div>
+
           <!-- Tutorial restart — visible to technicians and leads -->
           <div class="tour-restart-wrap" id="tour-restart-wrap">
             <button class="tour-restart-btn" onclick="restartTour()" aria-label="Restart the portal tutorial">
@@ -362,6 +373,11 @@
 
     <div class="pf" id="page-comms">
       <div id="comms-root"></div>
+    </div>
+
+    <!-- Lifecycle Email — the email engine's sequences, tracking and activity (js/features/lifecycle.js) -->
+    <div class="pf" id="page-lifecycle">
+      <div id="lc-root"></div>
     </div>
 
     <!-- Action Queue — one inbox for everything needing a human decision -->
@@ -1147,7 +1163,10 @@
             <button type="button" class="q-btn-ghost" style="white-space:nowrap" onclick="qRepOpenAddCompanyModal()">+ Add New</button>
           </div>
         </div>
-
+        <div class="q-1col" style="margin-bottom:0">
+          <label class="q-flabel">Job Price ($)</label>
+          <input class="q-inp" id="q-rep-amt" type="number" min="0" step="0.01" placeholder="0.00" oninput="qField('repair_amount',parseFloat(this.value)||0)">
+        </div>
       </div>
 
       <!-- Contact Info -->
@@ -2015,52 +2034,67 @@
   <button class="pas-apply-btn" id="pas-apply-btn" onclick="applyPoolAction()">Apply Changes</button>
 </div>
 
-<!-- ── Add AdHoc Event Modal ── -->
-<div class="conf-modal-backdrop" id="adhoc-modal-backdrop" onclick="closeAdHocModal(event)">
-  <div class="conf-modal" onclick="event.stopPropagation()">
+<!-- ── One-time Job: create modal ── -->
+<div class="conf-modal-backdrop" id="job-modal" onclick="closeNewJob()">
+  <div class="conf-modal job-modal" role="dialog" aria-modal="true" aria-labelledby="job-modal-title" onclick="event.stopPropagation()">
     <div class="conf-modal-hdr">
-      <div class="conf-modal-title">Add Calendar Event</div>
-      <button class="drawer-close" onclick="closeAdHocModal()">✕</button>
+      <div class="conf-modal-title" id="job-modal-title">New Job</div>
+      <button class="drawer-close" onclick="closeNewJob()" aria-label="Close">✕</button>
     </div>
     <div class="conf-modal-body">
       <div class="q-1col">
-        <label for="adhoc-date" class="q-flabel">Date</label>
-        <input type="date" class="q-inp" id="adhoc-date">
+        <label for="job-client-q" class="q-flabel">Client</label>
+        <div id="job-client-chip" class="job-client-chip" style="display:none"></div>
+        <div id="job-client-search">
+          <input type="search" class="q-inp" id="job-client-q" placeholder="Search name, address, phone or pool #" autocomplete="off" oninput="jobClientInput()">
+        </div>
+        <div id="job-client-results" class="job-results" aria-live="polite"></div>
+        <div id="job-new-client" class="job-new-client" style="display:none">
+          <input type="text" class="q-inp" id="job-nc-name" placeholder="Name *" maxlength="80" autocomplete="off">
+          <input type="text" class="q-inp" id="job-nc-address" placeholder="Street address *" maxlength="200" autocomplete="off">
+          <div class="job-2col">
+            <input type="text" class="q-inp" id="job-nc-city" placeholder="City" autocomplete="off">
+            <input type="tel" class="q-inp" id="job-nc-phone" placeholder="Phone" autocomplete="off">
+          </div>
+          <input type="text" class="q-inp" id="job-nc-gate" placeholder="Gate code (optional)" maxlength="120" autocomplete="off">
+        </div>
       </div>
       <div class="q-1col">
-        <label for="adhoc-type" class="q-flabel">Event Type</label>
-        <select class="q-inp" id="adhoc-type">
-          <option value="Proposal">Proposal</option>
-          <option value="One-Time Service">One-Time Service</option>
-          <option value="Green to Clean">Green to Clean</option>
-          <option value="Other">Other</option>
-        </select>
+        <label for="job-title" class="q-flabel">Job title</label>
+        <input type="text" class="q-inp" id="job-title" placeholder="e.g. Replace pump seal, Acid wash" maxlength="120" autocomplete="off">
       </div>
       <div class="q-1col">
-        <label for="adhoc-customer" class="q-flabel">Customer Name / Pool</label>
-        <input type="text" class="q-inp" id="adhoc-customer" placeholder="John Doe">
+        <span class="q-flabel">Date</span>
+        <div class="pas-day-grid" id="job-date-chips"></div>
       </div>
       <div class="q-1col">
-        <label for="adhoc-address" class="q-flabel">Address &amp; City</label>
-        <input type="text" class="q-inp" id="adhoc-address" placeholder="123 Main St, San Antonio">
+        <label for="job-tech" class="q-flabel">Technician</label>
+        <select class="q-inp" id="job-tech"></select>
       </div>
       <div class="q-1col">
-        <label for="adhoc-operator" class="q-flabel">Operator</label>
-        <select class="q-inp" id="adhoc-operator">
-          <option value="UNASSIGNED">Unassigned</option>
-        </select>
+        <span class="q-flabel">Estimated time <span style="font-weight:400;color:var(--muted)">(optional)</span></span>
+        <div class="pas-day-grid" id="job-est-chips"></div>
       </div>
       <div class="q-1col">
-        <label for="adhoc-notes" class="q-flabel">Notes <span style="font-weight:400;color:var(--muted);">(Optional)</span></label>
-        <input type="text" class="q-inp" id="adhoc-notes" placeholder="Needs pressure wash...">
+        <label for="job-materials" class="q-flabel">Materials needed <span style="font-weight:400;color:var(--muted)">(one per line)</span></label>
+        <textarea class="q-inp" id="job-materials" rows="3" placeholder="Pump seal kit&#10;Teflon tape"></textarea>
       </div>
+      <div class="q-1col">
+        <label for="job-notes" class="q-flabel">Notes</label>
+        <textarea class="q-inp" id="job-notes" rows="3" maxlength="2000" placeholder="Anything the tech should know"></textarea>
+      </div>
+      <div class="job-err" id="job-err" role="alert"></div>
     </div>
     <div class="conf-modal-foot">
-      <button class="conf-cancel-btn" onclick="closeAdHocModal()">Cancel</button>
-      <button class="conf-submit-btn" id="btn-save-adhoc" onclick="saveAdHocEvent()">Save Event</button>
+      <button class="conf-cancel-btn" onclick="closeNewJob()">Cancel</button>
+      <button class="conf-submit-btn" onclick="saveNewJob()">Save Job</button>
     </div>
   </div>
 </div>
+
+<!-- ── One-time Job: details sheet ── -->
+<div class="pool-action-backdrop" id="job-sheet-backdrop" onclick="closeJobSheet()"></div>
+<div class="pool-action-sheet job-sheet" id="job-sheet" role="dialog" aria-modal="true" aria-label="Job details"></div>
 
 <!-- ── CRM Detail Modal ── -->
 <div class="conf-modal-backdrop" id="crm-detail-modal" onclick="closeCRMDetail()">
@@ -2137,6 +2171,14 @@
           Paste rows from a spreadsheet (tab-separated) or upload a CSV.<br>
           Columns: <strong>CLIENT NAME · ADDRESS · CITY · EMAIL · PHONE · POOL INFO · YEAR BUILT · Area</strong>
         </p>
+        <div style="margin-bottom:.75rem">
+          <label for="import-leads-source" style="font-size:.82rem;font-weight:600;display:block;margin-bottom:.3rem">Where is this list from?</label>
+          <select class="si" id="import-leads-source">
+            <option value="mcp" selected>Mission Custom Pools (MCP) past customers</option>
+            <option value="other_list">Another list</option>
+          </select>
+          <div style="font-size:.75rem;color:var(--muted);margin-top:.25rem">MCP leads are added to the MCP Legacy emails automatically (Lifecycle Email → Needs review). Nobody is emailed until a batch starts them.</div>
+        </div>
         <div style="margin-bottom:.75rem">
           <label style="font-size:.82rem;font-weight:600;display:block;margin-bottom:.3rem">Upload CSV File</label>
           <input type="file" id="import-leads-file" accept=".csv" class="si" onchange="importLeadsFromFile(event)">
@@ -2260,11 +2302,11 @@
 <script src="/js/features/admin.js"></script>
 <script src="/js/features/inventory.js"></script>
 <script src="/js/features/quotes.js"></script>
-<script src="/js/features/crm.js"></script>
+<script src="/js/features/crm.js?v=2"></script>
 <script src="/js/features/training.js"></script>
 <script src="/js/features/home.js"></script>
 <script src="/js/features/onboarding.js"></script>
-<script src="/js/features/startup-requests.js"></script>
+<script src="/js/features/startup-requests.js?v=2"></script>
 <script src="/js/features/registration.js"></script>
 <script src="/js/features/financial.js"></script>
 <script src="/js/features/visit-history.js"></script>
@@ -2272,12 +2314,29 @@
 <script src="/js/features/startup_checklists.js"></script>
 <script src="/js/features/jobs.js?v=jobs-v10"></script>
 <script src="/js/features/comms.js"></script>
+<script src="/js/lib/contact-import.js?v=3"></script>
+<script src="/js/lib/batches.js?v=2"></script>
+<script src="/js/features/lifecycle.js?v=37"></script>
+<script src="/js/features/lifecycle-import.js?v=7"></script>
+<script src="/js/features/lifecycle-batches.js?v=9"></script>
+<script src="/js/features/lifecycle-campaigns.js?v=13"></script>
+<script src="/js/lib/email-render.js?v=1"></script>
+<script src="/js/features/lifecycle-templates.js?v=4"></script>
+<script src="/js/features/lifecycle-editor.js?v=6"></script>
+<script src="/js/features/lifecycle-singles.js?v=2"></script>
+<script src="/js/features/lifecycle-tags.js?v=2"></script>
+<script src="/js/features/lifecycle-attachments.js?v=2"></script>
+<script src="/js/features/lifecycle-crm.js?v=4"></script>
+<script src="/js/features/lifecycle-cleanup.js?v=2"></script>
+<script src="/js/features/lifecycle-help.js?v=5"></script>
+<script src="/js/features/lifecycle-waiting.js?v=3"></script>
 <script src="/js/features/action-queue.js"></script>
 <script src="/js/features/scope-library.js"></script>
 <script src="/js/features/service-areas.js"></script>
 <script src="/js/features/merge-duplicates.js"></script>
 <script src="/js/features/contracts.js"></script>
 <script src="/js/features/service-requests.js"></script>
+<script src="/js/features/one-time-jobs.js"></script>
 <script src="/js/lib/vendor/driver.iife.min.js"></script>
 <script src="/js/features/tour.js"></script>
 <script src="/app.js"></script>

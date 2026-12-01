@@ -140,7 +140,7 @@ async function send(msg) {
     subject: msg.subject,
     htmlBody: msg.html,
     plainBody: msg.text,
-    replyTo: cfg.replyTo,
+    replyTo: msg.replyTo || cfg.replyTo,
     dedupeKey: msg.idempotencyKey || '',
     ts: Date.now(),
     nonce: crypto.randomUUID()
@@ -163,6 +163,31 @@ async function send(msg) {
   catch (_) { return { ok: false, error: 'Apps Script returned non-JSON: ' + text.slice(0, 120) }; }
   if (!json.ok) return { ok: false, error: json.error || 'Apps Script refused the send' };
   return { ok: true, id: json.messageId || '' };
+}
+
+// Asks Apps Script who currently wants this event (the Users-sheet preference
+// system in appscript/StaffNotify.js), signed the same way every call in this
+// file already is. Falls back to the static SERVICE_REQUEST_OFFICE_EMAIL list
+// on any failure — including before get_notification_recipients is deployed —
+// so an office alert never goes silently unsent while this rolls out.
+async function fetchNotificationRecipients_(eventType, cfg) {
+  try {
+    if (!cfg.secret) return [];
+    const body = asciiJson({
+      action: 'get_notification_recipients',
+      event_type: eventType,
+      ts: Date.now(),
+      nonce: crypto.randomUUID()
+    });
+    const sig = crypto.createHmac('sha256', cfg.secret).update(body).digest('hex');
+    const url = appsScriptUrl() + (appsScriptUrl().includes('?') ? '&' : '?') + 'sig=' + sig;
+    const res = await fetch(url, { method: 'POST', headers: { 'content-type': 'application/json' }, body });
+    const json = await res.json();
+    if (json && json.ok && Array.isArray(json.emails)) return json.emails.filter(Boolean);
+  } catch (_) {
+    // Fall through to the static fallback below.
+  }
+  return [];
 }
 
 // ── Shell ───────────────────────────────────────────────────────────────────
@@ -271,7 +296,9 @@ export async function notifyCustomer(request, categoryLabel) {
 export async function notifyOffice(request, categoryLabel, matchSummary) {
   try {
     const cfg = notifyConfig();
-    if (!cfg.office.length) return { ok: false, skipped: 'no SERVICE_REQUEST_OFFICE_EMAIL configured' };
+    const dynamicRecipients = await fetchNotificationRecipients_('service_request_submitted', cfg);
+    const recipients = dynamicRecipients.length ? dynamicRecipients : cfg.office;
+    if (!recipients.length) return { ok: false, skipped: 'no SERVICE_REQUEST_OFFICE_EMAIL configured' };
 
     const name = [request.first_name, request.last_name].filter(Boolean).join(' ').trim() || 'No name given';
     const address = [request.service_address, request.city, request.zip_code].filter(Boolean).join(', ');
@@ -312,7 +339,7 @@ export async function notifyOffice(request, categoryLabel, matchSummary) {
     ].filter(Boolean).join('\n');
 
     return await send({
-      to: cfg.office,
+      to: recipients,
       subject: `${urgent ? '[ASAP] ' : ''}New service request — ${name} (${categoryLabel})`,
       html: shell(body, cfg, { preheader: `${name} — ${categoryLabel}` }),
       text,
@@ -321,4 +348,22 @@ export async function notifyOffice(request, categoryLabel, matchSummary) {
   } catch (error) {
     return { ok: false, error: String(error && error.message || error) };
   }
+}
+
+// Lifecycle Email Engine heartbeat alerts (api/email.js → op=heartbeat) use the
+// same signed relay. It runs in the portal's project and account, not the
+// engine's, so an alert still arrives when the engine itself is what broke
+// (email-engine/docs/PLAN.md → Operations → Independent heartbeat). The dedupe
+// key allows one alert per subject per day.
+// key: a caller's own dedupe key (forwarded engine alerts pass the last alert's id).
+// Replies go back to the recipient, not the office address.
+export async function sendEngineAlert(to, subject, text, key) {
+  const html = '<pre style="font-family:Menlo,Consolas,monospace;font-size:13px;white-space:pre-wrap;">' + esc(text) + '</pre>';
+  return send({ to, subject, html, text, replyTo: to, idempotencyKey: key || ('ee-heartbeat:' + new Date().toISOString().slice(0, 10) + ':' + subject) });
+}
+
+// A "Request a change" from the Lifecycle page (api/_lib/change-requests.js), to Mau from
+// the portal's Gmail. Replies go to the office address (Tony) by default.
+export async function sendChangeRequest(to, mail, key) {
+  return send({ to, subject: mail.subject, html: mail.html, text: mail.text, idempotencyKey: key });
 }

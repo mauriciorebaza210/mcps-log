@@ -20,8 +20,8 @@ const _qDef = () => ({
   startup_chemical:true, startup_programming:true, startup_pool_school:false,
   startup_company:'', startup_company_email:'', startup_companies:[], startup_company_saving:false,
   sponsored_by_mcp:false, startup_start_date:'',
-  repair_type:'repair_replacement', repair_company:'', repair_address:'',
-  repair_desc:'', repair_amount:0, repair_sku:'',
+  repair_type:'repair_replacement', repair_company:'',
+  repair_amount:0,
   repair_job_name:'', repair_priority:'medium', repair_equipment:'',
   repair_issue:'', repair_assigned_to:'', repair_parts:[],
   people:[], client_id:'', location_id:'', pool_id:'',
@@ -1000,7 +1000,7 @@ function qReset() {
     'q-startup-co','q-startup-company-email','q-startup-date','q-startup-company-select',
     'q-rep-name','q-rep-issue','q-rep-equip','q-rep-tech','q-rep-company-select',
     'q-rep-client-search','q-rep-client-select','q-rep-location-select',
-    'q-adj-val','q-manual-price','q-scope-custom'
+    'q-adj-val','q-manual-price','q-scope-custom','q-rep-amt'
   ].forEach(id => { const el = document.getElementById(id); if (el) el.value = ''; });
 
   const adjType = document.getElementById('q-adj-type');
@@ -1206,7 +1206,9 @@ async function qLoadQuote(quoteId) {
   const msg = document.getElementById('q-save-msg');
   if (msg) { msg.className = 'q-msg'; msg.textContent = 'Loading ' + id + '…'; }
   try {
-    const res = await apiLocalGet('/api/quotes/get', { quote_id: id });
+    // apiLocalGet doesn't add the session token (apiLocalPost does), and
+    // /api/quotes/get requires it: without this every reopen was a 401.
+    const res = await apiLocalGet('/api/quotes/get', { quote_id: id, token: currentSessionToken_() });
     if (!res.ok) {
       if (msg) { msg.className = 'q-msg err'; msg.textContent = res.error || 'Could not load that quote.'; }
       return;
