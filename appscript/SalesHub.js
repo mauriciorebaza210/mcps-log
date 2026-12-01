@@ -144,8 +144,27 @@ function headerIndex_(headers, name) {
   return headers.map(normalizeHeader_).indexOf(target);
 }
 
+// Per-execution memo for ensureSheet_. A GAS execution is one request, and
+// headers are only ever ADDED, so once a sheet has been checked against a given
+// header list it stays valid for the rest of the request. Without this the same
+// tab was header-checked (and re-frozen — a write) 10-20 times per Quote Tool click.
+var _ensuredSheetKeys_ = {};
+var _normalizedSalesEnsured_ = false;
+
 function ensureSheet_(name, headers) {
   const ss = getCrmSpreadsheet_();
+  const memoKey = name + '\u0001' + headers.join('\u0001');
+  if (_ensuredSheetKeys_[memoKey]) {
+    const memoSheet = ss.getSheetByName(name);
+    if (memoSheet) return memoSheet;
+    delete _ensuredSheetKeys_[memoKey];   // deleted mid-request: fall through and recreate
+  }
+  const ensured = ensureSheetUncached_(ss, name, headers);
+  _ensuredSheetKeys_[memoKey] = true;
+  return ensured;
+}
+
+function ensureSheetUncached_(ss, name, headers) {
   let sheet = ss.getSheetByName(name);
   if (!sheet) {
     sheet = ss.insertSheet(name);
@@ -166,7 +185,8 @@ function ensureSheet_(name, headers) {
       existingNorm.push(normalizeHeader_(h));
     }
   });
-  sheet.setFrozenRows(1);
+  // Read is cheaper than an unconditional write on every call.
+  if (sheet.getFrozenRows() !== 1) sheet.setFrozenRows(1);
   return sheet;
 }
 
@@ -189,6 +209,8 @@ function ensureQuotesLinkHeaders_() {
 }
 
 function ensureNormalizedSalesSheets_() {
+  // Once per execution (see _ensuredSheetKeys_). Was running 2-3x per request.
+  if (_normalizedSalesEnsured_) return { ok: true };
   ensureQuotesLinkHeaders_();
   ensureSheet_('Clients', MCPS_CLIENT_HEADERS);
   ensureSheet_('Client_Locations', MCPS_LOCATION_HEADERS);
@@ -199,6 +221,7 @@ function ensureNormalizedSalesSheets_() {
   ensureSheet_('Service_Accounts', MCPS_SERVICE_ACCOUNT_HEADERS);
   ensureSheet_('Migration_Log', MCPS_MIGRATION_LOG_HEADERS);
   ensureSheet_('Pool_Companies', MCPS_POOL_COMPANY_HEADERS);
+  _normalizedSalesEnsured_ = true;   // only after every step succeeded
   return { ok: true };
 }
 
@@ -880,8 +903,15 @@ function handleGetSigningLink_(payload) {
     if (!quoteId) return { ok: false, error: 'quote_id or agreement_id required' };
     const hit = getQuoteById_(quoteId);
     if (!hit) return { ok: false, error: 'Quote not found: ' + quoteId };
-    const result = getProposalByQuoteId_(quoteId);
-    const proposal = result.proposal;
+    // Fast path: the Quotes row already carries proposal_id (written by the save
+    // and by every prior sync), so read that Proposals row directly instead of
+    // running the full write-sync. Fall back to the sync only for an unsynced quote.
+    let proposal = null;
+    const knownProposalId = String(value_(hit.object, 'proposal_id') || '').trim();
+    if (knownProposalId) {
+      proposal = findRowByValue_(ensureSheet_('Proposals', MCPS_PROPOSAL_HEADERS), 'proposal_id', knownProposalId);
+    }
+    if (!proposal) proposal = getProposalByQuoteId_(quoteId).proposal;
     if (!proposal) return { ok: false, error: 'Proposal not found for quote ' + quoteId };
 
     const approvals = ensureSheet_('Proposal_Approvals', MCPS_PROPOSAL_APPROVAL_HEADERS);
