@@ -2733,7 +2733,19 @@ function fetchImageAsDataUri_(url) {
   }
 }
 
+// Cached for 6 h: the logo was re-downloaded from Drive on every Generate Packet.
+// CacheService values max out at 100 KB, so a bigger logo just skips the cache.
 function getProposalLogoDataUri_(props) {
+  const cacheKey = 'proposal_logo_uri:' + (props.getProperty('PROPOSAL_LOGO_FILE_ID') ||
+    props.getProperty('PROPOSAL_LOGO_URL') || 'default');
+  let cache = null;
+  try { cache = CacheService.getScriptCache(); const hit = cache.get(cacheKey); if (hit) return hit; } catch (e) {}
+  const uri = getProposalLogoDataUriUncached_(props);
+  try { if (uri && cache && uri.length < 95000) cache.put(cacheKey, uri, 21600); } catch (e) {}
+  return uri;
+}
+
+function getProposalLogoDataUriUncached_(props) {
   const fileId = props.getProperty('PROPOSAL_LOGO_FILE_ID');
   if (fileId) {
     try {
@@ -3215,25 +3227,27 @@ function findOrCreateProposalFromQuote_(clientId, locationId, q) {
     let proposalStatus = mapProposalStatus_(value_(q, 'status'));
     if (value_(q, 'proposal_accepted_at') && String(value_(q, 'status')).toUpperCase() !== 'ACTIVE_CUSTOMER') proposalStatus = 'ACCEPTED';
     if (value_(q, 'proposal_declined_at')) proposalStatus = 'DECLINED';
-    softSetCell_(proposals, existing._rowNum, 'client_id', clientId);
-    softSetCell_(proposals, existing._rowNum, 'location_id', locationId);
-    softSetCell_(proposals, existing._rowNum, 'status', proposalStatus);
-    softSetCell_(proposals, existing._rowNum, 'service_type', value_(q, 'service'));
-    softSetCell_(proposals, existing._rowNum, 'travel_fee', value_(q, 'travel_fee'));
-    softSetCell_(proposals, existing._rowNum, 'subtotal', value_(q, 'service_subtotal'));
-    softSetCell_(proposals, existing._rowNum, 'discount_type', value_(q, 'discount_type'));
-    softSetCell_(proposals, existing._rowNum, 'discount_value', value_(q, 'discount_value'));
-    softSetCell_(proposals, existing._rowNum, 'discount_amount', value_(q, 'discount_amount'));
-    softSetCell_(proposals, existing._rowNum, 'discounted_subtotal', value_(q, 'discounted_service_subtotal'));
-    softSetCell_(proposals, existing._rowNum, 'sales_tax', value_(q, 'sales_tax'));
-    softSetCell_(proposals, existing._rowNum, 'total', value_(q, 'total_with_tax'));
-    softSetCell_(proposals, existing._rowNum, 'contract_url', value_(q, 'contract_url'));
-    softSetCell_(proposals, existing._rowNum, 'sent_at', value_(q, 'proposal_sent_at') || value_(q, 'sent_at') || value_(q, 'send_contract_at'));
-    softSetCell_(proposals, existing._rowNum, 'accepted_at', value_(q, 'proposal_accepted_at') || value_(q, 'signed_at'));
-    softSetCell_(proposals, existing._rowNum, 'declined_at', value_(q, 'proposal_declined_at') || value_(q, 'lost_at'));
-    softSetCell_(proposals, existing._rowNum, 'converted_at', String(value_(q, 'status')).toUpperCase() === 'ACTIVE_CUSTOMER' ? now : value_(existing, 'converted_at'));
-    softSetCell_(proposals, existing._rowNum, 'notes', value_(q, 'notes'));
-    softSetCell_(proposals, existing._rowNum, 'updated_at', now);
+    updateObjectRow_(proposals, existing._rowNum, {
+      client_id: clientId,
+      location_id: locationId,
+      status: proposalStatus,
+      service_type: value_(q, 'service'),
+      travel_fee: value_(q, 'travel_fee'),
+      subtotal: value_(q, 'service_subtotal'),
+      discount_type: value_(q, 'discount_type'),
+      discount_value: value_(q, 'discount_value'),
+      discount_amount: value_(q, 'discount_amount'),
+      discounted_subtotal: value_(q, 'discounted_service_subtotal'),
+      sales_tax: value_(q, 'sales_tax'),
+      total: value_(q, 'total_with_tax'),
+      contract_url: value_(q, 'contract_url'),
+      sent_at: value_(q, 'proposal_sent_at') || value_(q, 'sent_at') || value_(q, 'send_contract_at'),
+      accepted_at: value_(q, 'proposal_accepted_at') || value_(q, 'signed_at'),
+      declined_at: value_(q, 'proposal_declined_at') || value_(q, 'lost_at'),
+      converted_at: String(value_(q, 'status')).toUpperCase() === 'ACTIVE_CUSTOMER' ? now : value_(existing, 'converted_at'),
+      notes: value_(q, 'notes'),
+      updated_at: now
+    });
     return { proposal_id: String(existing.proposal_id), proposal_number: String(existing.proposal_number) };
   }
 
@@ -3352,20 +3366,23 @@ function findOrCreateServiceAccountFromQuote_(clientId, locationId, proposalId, 
   const existing = quoteId ? findRowByValue_(services, 'source_quote_id', quoteId) : null;
   const now = nowIso_();
   if (existing) {
-    softSetCell_(services, existing._rowNum, 'client_id', clientId);
-    softSetCell_(services, existing._rowNum, 'location_id', locationId);
-    softSetCell_(services, existing._rowNum, 'source_proposal_id', proposalId);
-    if (agreementId) softSetCell_(services, existing._rowNum, 'source_agreement_id', agreementId);
-    softSetCell_(services, existing._rowNum, 'pool_id', value_(q, 'pool_id'));
-    softSetCell_(services, existing._rowNum, 'status', mapServiceStatus_(value_(q, 'status')));
-    softSetCell_(services, existing._rowNum, 'invoice_day', value_(q, 'invoice_day'));
-    softSetCell_(services, existing._rowNum, 'billing_start', value_(q, 'billing_start'));
-    softSetCell_(services, existing._rowNum, 'monthly_rate', value_(q, 'discounted_service_subtotal') || value_(q, 'quote_subtotal'));
-    softSetCell_(services, existing._rowNum, 'service_end', value_(q, 'service_end'));
-    softSetCell_(services, existing._rowNum, 'payment_log', value_(q, 'payment_log'));
-    softSetCell_(services, existing._rowNum, 'contract_status', value_(q, 'contract_status'));
-    softSetCell_(services, existing._rowNum, 'contract_url', value_(q, 'contract_url'));
-    softSetCell_(services, existing._rowNum, 'updated_at', now);
+    const svcFields = {
+      client_id: clientId,
+      location_id: locationId,
+      source_proposal_id: proposalId
+    };
+    if (agreementId) svcFields.source_agreement_id = agreementId;
+    svcFields.pool_id = value_(q, 'pool_id');
+    svcFields.status = mapServiceStatus_(value_(q, 'status'));
+    svcFields.invoice_day = value_(q, 'invoice_day');
+    svcFields.billing_start = value_(q, 'billing_start');
+    svcFields.monthly_rate = value_(q, 'discounted_service_subtotal') || value_(q, 'quote_subtotal');
+    svcFields.service_end = value_(q, 'service_end');
+    svcFields.payment_log = value_(q, 'payment_log');
+    svcFields.contract_status = value_(q, 'contract_status');
+    svcFields.contract_url = value_(q, 'contract_url');
+    svcFields.updated_at = now;
+    updateObjectRow_(services, existing._rowNum, svcFields);
     return String(existing.service_account_id);
   }
 
@@ -3561,19 +3578,23 @@ function syncQuoteToNormalized_(quoteId, knownAgreementId, allowCreate) {
   const serviceAccountId = findOrCreateServiceAccountFromQuote_(clientId, locationId, proposal.proposal_id, q, agreementId);
   updateAgreementServiceAccountLink_(agreementId, serviceAccountId);
 
-  softSetCell_(hit.sheet, hit.rowNum, 'client_id', clientId);
-  softSetCell_(hit.sheet, hit.rowNum, 'location_id', locationId);
-  softSetCell_(hit.sheet, hit.rowNum, 'proposal_id', proposal.proposal_id);
-  softSetCell_(hit.sheet, hit.rowNum, 'proposal_number', proposal.proposal_number);
+  // Same fields, same order as the old per-cell writes — one header read.
+  const quoteLinkFields = {
+    client_id: clientId,
+    location_id: locationId,
+    proposal_id: proposal.proposal_id,
+    proposal_number: proposal.proposal_number
+  };
   if (agreementId) {
     const agreement = findRowByValue_(ensureSheet_('Service_Agreements', MCPS_SERVICE_AGREEMENT_HEADERS), 'agreement_id', agreementId);
-    softSetCell_(hit.sheet, hit.rowNum, 'agreement_id', agreementId);
-    if (agreement && agreement.agreement_number) softSetCell_(hit.sheet, hit.rowNum, 'agreement_number', agreement.agreement_number);
+    quoteLinkFields.agreement_id = agreementId;
+    if (agreement && agreement.agreement_number) quoteLinkFields.agreement_number = agreement.agreement_number;
   }
-  if (serviceAccountId) softSetCell_(hit.sheet, hit.rowNum, 'service_account_id', serviceAccountId);
-  softSetCell_(hit.sheet, hit.rowNum, 'migration_status', 'MIGRATED');
-  softSetCell_(hit.sheet, hit.rowNum, 'migration_notes', '');
-  softSetCell_(hit.sheet, hit.rowNum, 'migrated_at', nowIso_());
+  if (serviceAccountId) quoteLinkFields.service_account_id = serviceAccountId;
+  quoteLinkFields.migration_status = 'MIGRATED';
+  quoteLinkFields.migration_notes = '';
+  quoteLinkFields.migrated_at = nowIso_();
+  updateObjectRow_(hit.sheet, hit.rowNum, quoteLinkFields);
 
   if (value_(q, 'pool_id')) {
     const locations = ensureSheet_('Client_Locations', MCPS_LOCATION_HEADERS);
@@ -3957,9 +3978,28 @@ function markStartupServiceCompleteByPool_(poolId) {
   }
 }
 
+// Same result as calling softSetCell_ once per field, but reads the header row
+// ONCE and then issues the writes back to back. softSetCell_ re-reads the header
+// before every cell, and a read right after a write forces Sheets to flush, so
+// N fields cost N round trips; here consecutive setValue calls batch into one.
+// Only the named cells are written (never the whole row), so formulas and other
+// columns are untouched.
 function updateObjectRow_(sheet, rowNum, fields) {
-  Object.keys(fields || {}).forEach(function(k) {
-    softSetCell_(sheet, rowNum, k, fields[k]);
+  const keys = Object.keys(fields || {});
+  if (!keys.length) return;
+  const headers = sheet.getRange(1, 1, 1, Math.max(sheet.getLastColumn(), 1)).getValues()[0]
+    .map(normalizeHeader_);
+  let width = headers.length;
+  keys.forEach(function(k) {
+    const norm = normalizeHeader_(k);
+    let idx = headers.indexOf(norm);
+    if (idx === -1) {                          // same column-append rule as softSetCell_
+      idx = width++;
+      sheet.getRange(1, idx + 1).setValue(k);
+      headers[idx] = norm;
+    }
+    const v = fields[k];
+    sheet.getRange(rowNum, idx + 1).setValue(v !== undefined && v !== null ? v : '');
   });
 }
 
