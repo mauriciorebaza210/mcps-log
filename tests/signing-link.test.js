@@ -47,10 +47,10 @@ const ok = (c, m) => { if (c) { pass++; console.log('  ✓ ' + m); } else { fail
 function wire(t, opts) {
   const { ctx, calls } = t;
   ctx.ensureNormalizedSalesSheets_ = () => ({ ok: true });
-  ctx.getQuoteById_ = () => ({ object: { quote_id: 'Q1', proposal_id: opts.proposalId || '' }, sheet: {}, rowNum: 2 });
+  ctx.getQuoteById_ = () => ({ object: { quote_id: 'Q1', proposal_id: opts.proposalId || '', agreement_id: opts.proposalId ? 'AGR-1' : '' }, sheet: {}, rowNum: 2 });
   ctx.getProposalByQuoteId_ = () => { calls.sync++; return { proposal: { proposal_id: 'P-SYNC' } }; };
   ctx.findRowByValue_ = (sheet, col, val) => {
-    if (col === 'proposal_id') return opts.proposalRow === undefined ? { proposal_id: val } : opts.proposalRow;
+    if (col === 'proposal_id') return opts.proposalRow === undefined ? { proposal_id: val, legacy_quote_id: 'Q1' } : opts.proposalRow;
     if (col === 'approval_id') return { _rowNum: 5, approval_id: val, token: 'tok123', expires_at: 'E' };
     if (col === 'agreement_id') return { source_quote_id: 'Q1' };
     return null;

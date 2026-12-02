@@ -763,6 +763,30 @@ function getProposalByQuoteId_(quoteId) {
   };
 }
 
+// Same answer as getProposalByQuoteId_, without the full write-sync when the
+// quote is already fully linked. The Vercel quote save/edit writes every
+// normalized tab itself, and every GAS action that changes a quote's status
+// re-syncs on its own, so re-deriving all of it here was ~seconds of redundant
+// Sheets writes per click. Fast path only when the Quotes row carries BOTH
+// proposal_id and agreement_id (signing resolves the agreement with creation
+// forbidden, so an unlinked quote must still go through the sync that creates it)
+// and the Proposals row points back at this quote. Anything else: the old sync.
+function getProposalByQuoteIdFast_(quoteId, quoteRow) {
+  const qid = String(quoteId || '').trim();
+  const proposalId = String(value_(quoteRow, 'proposal_id') || '').trim();
+  const agreementId = String(value_(quoteRow, 'agreement_id') || '').trim();
+  if (qid && proposalId && agreementId) {
+    const proposals = ensureSheet_('Proposals', MCPS_PROPOSAL_HEADERS);
+    const proposal = findRowByValue_(proposals, 'proposal_id', proposalId);
+    if (proposal && String(value_(proposal, 'legacy_quote_id') || '').trim() === qid) {
+      return { sync: null, synced: false, proposal: proposal, proposals: proposals };
+    }
+  }
+  const slow = getProposalByQuoteId_(qid);
+  slow.synced = true;
+  return slow;
+}
+
 // ── Agreement-link email (sent when a proposal goes out for signature) ───────
 // ⚠️ Leads with "Prepared For", NOT the price — confirmed with Mau, per Tony's
 // review. The investment appears on the signing page below the terms.
@@ -903,15 +927,7 @@ function handleGetSigningLink_(payload) {
     if (!quoteId) return { ok: false, error: 'quote_id or agreement_id required' };
     const hit = getQuoteById_(quoteId);
     if (!hit) return { ok: false, error: 'Quote not found: ' + quoteId };
-    // Fast path: the Quotes row already carries proposal_id (written by the save
-    // and by every prior sync), so read that Proposals row directly instead of
-    // running the full write-sync. Fall back to the sync only for an unsynced quote.
-    let proposal = null;
-    const knownProposalId = String(value_(hit.object, 'proposal_id') || '').trim();
-    if (knownProposalId) {
-      proposal = findRowByValue_(ensureSheet_('Proposals', MCPS_PROPOSAL_HEADERS), 'proposal_id', knownProposalId);
-    }
-    if (!proposal) proposal = getProposalByQuoteId_(quoteId).proposal;
+    const proposal = getProposalByQuoteIdFast_(quoteId, hit.object).proposal;
     if (!proposal) return { ok: false, error: 'Proposal not found for quote ' + quoteId };
 
     const approvals = ensureSheet_('Proposal_Approvals', MCPS_PROPOSAL_APPROVAL_HEADERS);
@@ -961,7 +977,7 @@ function handleSendProposalForApproval_(payload) {
     const hit = getQuoteById_(quoteId);
     if (!hit) return { ok: false, error: 'Quote not found: ' + quoteId };
     const q = hit.object;
-    const result = getProposalByQuoteId_(quoteId);
+    const result = getProposalByQuoteIdFast_(quoteId, q);
     const proposal = result.proposal;
     if (!proposal) return { ok: false, error: 'Proposal not found for quote ' + quoteId };
     const pdfUrl = value_(proposal, 'proposal_pdf_url') || value_(q, 'proposal_pdf_url');
@@ -1231,7 +1247,7 @@ function handleGetAgreementPreview_(payload) {
     if (!quoteId) return { ok: false, error: 'quote_id required' };
     const hit = getQuoteById_(quoteId);
     if (!hit) return { ok: false, error: 'Quote not found: ' + quoteId };
-    const result = getProposalByQuoteId_(quoteId);
+    const result = getProposalByQuoteIdFast_(quoteId, hit.object);
     const proposal = result && result.proposal;
     if (!proposal) {
       return { ok: false, error: 'Generate the proposal first — there is nothing to preview yet.' };
@@ -2788,13 +2804,17 @@ function handleGenerateProposal_(payload) {
     ensureNormalizedSalesSheets_();
     const quoteId = String(payload.quote_id || '').trim();
     if (!quoteId) return { ok: false, error: 'quote_id required' };
-    const sync = syncQuoteToNormalized_(quoteId);
-    const hit = getQuoteById_(quoteId);
+    const first = getQuoteById_(quoteId);
+    if (!first) return { ok: false, error: 'Quote not found: ' + quoteId };
+    const found = getProposalByQuoteIdFast_(quoteId, first.object);
+    // After a fallback sync, re-read the quote exactly as before (the sync writes
+    // its link fields onto the row).
+    const hit = found.synced ? getQuoteById_(quoteId) : first;
     if (!hit) return { ok: false, error: 'Quote not found: ' + quoteId };
     const q = hit.object;
 
-    const proposals = ensureSheet_('Proposals', MCPS_PROPOSAL_HEADERS);
-    const proposal = findRowByValue_(proposals, 'proposal_id', sync.proposal_id);
+    const proposals = found.proposals;
+    const proposal = found.proposal;
     if (!proposal) return { ok: false, error: 'Proposal not found for quote ' + quoteId };
 
     // Freeze the scope that this PDF is about to show onto the quote, so the
